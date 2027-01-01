@@ -1,0 +1,16 @@
+[Unit]
+Description=Apply this host's apps from the infra repository
+Documentation=https://github.com/albsadowski/instllr
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+# The token file ~/.instllr.json is looked up below HOME.
+Environment=HOME=/root
+ExecStart=/usr/local/bin/instllr sync
+# Downloads and install steps have their own limits. After SIGTERM sync still
+# needs time to restore the previous version.
+TimeoutStartSec=2h
+TimeoutStopSec=15min
+KillMode=mixed
