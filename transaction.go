@@ -53,7 +53,17 @@ type savedUnit struct {
 	Existed bool
 	Enabled bool
 	Active  bool
-	Touched bool
+	Touched bool // a restart or stop may have been requested
+	// Invocation identifies the process systemd had started before any file was
+	// replaced. Empty means unknown, also in journals of earlier versions.
+	Invocation string `json:",omitempty"`
+	Unstable   bool   `json:",omitempty"` // was already failing to stay up
+}
+
+// unchanged reports whether the unit demonstrably still runs the process that
+// was started from the previous files.
+func (u savedUnit) unchanged(now unitState) bool {
+	return u.Invocation != "" && now.Invocation == u.Invocation && now.running()
 }
 
 // journal is what it takes to restore the previous generation of one app.
@@ -77,15 +87,16 @@ const journalVersion = 1
 var errInterrupted = errors.New("interrupted")
 
 type unitState struct {
-	Load, Active, Sub, File string
-	PID, Restarts           int
+	Load, Active, Sub, File, Invocation string
+	PID, Restarts                       int
 }
 
 func (u unitState) running() bool { return u.Active == "active" && u.Sub == "running" }
 func (u unitState) enabled() bool { return u.File == "enabled" }
+func (u unitState) stopped() bool { return u.Active == "inactive" || u.Active == "failed" }
 
 func (s *System) unitState(ctx context.Context, name string) (unitState, error) {
-	out, err := s.do(ctx, "systemctl", "show", "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,NRestarts", name+".service")
+	out, err := s.do(ctx, "systemctl", "show", "--property=LoadState,ActiveState,SubState,UnitFileState,MainPID,NRestarts,InvocationID", name+".service")
 	if err != nil {
 		return unitState{}, err
 	}
@@ -105,6 +116,8 @@ func (s *System) unitState(ctx context.Context, name string) (unitState, error) 
 			u.PID, _ = strconv.Atoi(v)
 		case "NRestarts":
 			u.Restarts, _ = strconv.Atoi(v)
+		case "InvocationID":
+			u.Invocation = v
 		}
 	}
 	if u.Active == "" {
@@ -182,11 +195,14 @@ func (s *System) snapshot(ctx context.Context, a *activation) (*journal, error) 
 		if err != nil {
 			return nil, err
 		}
+		active := !u.stopped() && u.Active != "deactivating"
 		j.Units = append(j.Units, savedUnit{
-			Name:    name,
-			Existed: exists(s.Paths.unit(name)),
-			Enabled: u.enabled(),
-			Active:  u.Active != "inactive" && u.Active != "failed" && u.Active != "deactivating",
+			Name:       name,
+			Existed:    exists(s.Paths.unit(name)),
+			Enabled:    u.enabled(),
+			Active:     active,
+			Invocation: u.Invocation,
+			Unstable:   active && !u.running(),
 		})
 	}
 	if a.Nginx {
@@ -399,28 +415,49 @@ func (s *System) rollback(ctx context.Context, j *journal) error {
 		_, err := s.do(ctx, "systemctl", args...)
 		try("systemctl "+strings.Join(args, " "), err)
 	}
+	stop := func(name string) {
+		if _, err := s.do(ctx, "systemctl", "stop", name+".service"); err != nil {
+			try("stopping "+name, err)
+		} else if now, err := s.unitState(ctx, name); err != nil || !now.stopped() {
+			try("stopping "+name, errors.Join(fmt.Errorf("service is %s", now.Active), err))
+		}
+	}
+	kept := map[string]bool{}
 	for _, u := range j.Units {
 		if !u.Existed && exists(s.Paths.unit(u.Name)) {
-			run("disable", "--now", u.Name+".service")
+			if _, err := s.do(ctx, "systemctl", "disable", "--now", u.Name+".service"); err != nil {
+				try("disabling "+u.Name, err)
+				kept[s.Paths.unit(u.Name)] = true // a retry needs the definition
+			}
 		}
 	}
 	for i := range j.Files {
 		f := &j.Files[i]
-		try("restoring "+f.Path, s.restoreFile(ctx, j, f))
+		if !kept[f.Path] {
+			try("restoring "+f.Path, s.restoreFile(ctx, j, f))
+		}
 	}
 	if j.Reload {
 		run("daemon-reload")
 	}
+	// With the old definitions loaded, compare what runs now with what ran
+	// before. Anything may have restarted a unit while new files were in place.
 	var verify []string
 	for _, u := range j.Units {
-		if !u.Existed {
-			// Forget the failed state of a unit that no longer has a file.
-			s.do(ctx, "systemctl", "reset-failed", u.Name+".service")
-			continue
-		}
 		cur, err := s.unitState(ctx, u.Name)
 		if err != nil {
 			try("state of "+u.Name, err)
+			continue
+		}
+		if !u.Existed {
+			if kept[s.Paths.unit(u.Name)] {
+				continue
+			}
+			if !cur.stopped() {
+				stop(u.Name)
+			}
+			// Forget the failed state of a unit that no longer has a file.
+			s.do(ctx, "systemctl", "reset-failed", u.Name+".service")
 			continue
 		}
 		if u.Enabled && !cur.enabled() {
@@ -428,18 +465,24 @@ func (s *System) rollback(ctx context.Context, j *journal) error {
 		} else if !u.Enabled && cur.enabled() {
 			run("disable", u.Name+".service")
 		}
-		if !u.Touched {
+		switch {
+		case !u.Active:
+			if !cur.stopped() {
+				stop(u.Name)
+			}
 			continue
-		}
-		if !u.Active {
-			run("stop", u.Name+".service")
+		case u.unchanged(cur):
+			if u.Touched { // a requested restart could still be on its way
+				verify = append(verify, u.Name)
+			}
 			continue
-		}
-		if cur.Active == "failed" {
+		case cur.Active == "failed":
 			run("reset-failed", u.Name+".service")
 		}
 		run("restart", u.Name+".service")
-		verify = append(verify, u.Name)
+		if !u.Unstable {
+			verify = append(verify, u.Name)
+		}
 	}
 	try("verifying restored services", s.verifyStable(ctx, verify))
 	if j.Nginx && j.NginxActive {
@@ -449,13 +492,12 @@ func (s *System) rollback(ctx context.Context, j *journal) error {
 			run("reload-or-restart", "nginx.service")
 		}
 	}
-	if len(errs) > 0 {
-		return errors.Join(errs...)
-	}
-	if j.ReleaseDir != "" {
+	if len(errs) == 0 && j.ReleaseDir != "" {
 		try("removing "+j.ReleaseDir, os.RemoveAll(j.ReleaseDir))
 	}
-	try("closing journal", s.discard(j))
+	if len(errs) == 0 {
+		try("closing journal", s.discard(j))
+	}
 	return errors.Join(errs...)
 }
 
@@ -526,11 +568,8 @@ func (s *System) recover(ctx context.Context) error {
 	}
 	s.printf("Recovering interrupted activation of %s\n", j.App)
 	if j.BootID != s.bootID() {
-		// The host restarted in between, so systemd and nginx have loaded the
-		// half-written generation whether or not sync got to them.
-		for i := range j.Units {
-			j.Units[i].Touched = true
-		}
+		// The host restarted in between, so nginx has loaded the half-written
+		// generation whether or not sync got to it. Units show it themselves.
 		j.Nginx = true
 	}
 	if err := s.rollback(ctx, j); err != nil {

@@ -54,6 +54,7 @@ type fakeUnit struct {
 	active, sub string
 	enabled     bool
 	pid         int
+	invocation  string
 	env         []string
 	creds       map[string]string // as delivered at the last start
 }
@@ -71,6 +72,7 @@ func (h *fakeHost) start(name string) error {
 	u := h.unit(name)
 	h.nextPID++
 	u.pid, u.active, u.sub, u.creds, u.env = h.nextPID, "active", "running", map[string]string{}, nil
+	u.invocation = fmt.Sprintf("%032x", h.nextPID)
 	if name == "nginx" {
 		return nil
 	}
@@ -224,7 +226,7 @@ func (h *fakeHost) Run(ctx context.Context, c Cmd) ([]byte, error) {
 				file = "enabled"
 			}
 		}
-		return fmt.Appendf(nil, "LoadState=%s\nActiveState=%s\nSubState=%s\nUnitFileState=%s\nMainPID=%d\nNRestarts=0\n", load, u.active, u.sub, file, u.pid), nil
+		return fmt.Appendf(nil, "LoadState=%s\nActiveState=%s\nSubState=%s\nUnitFileState=%s\nMainPID=%d\nNRestarts=0\nInvocationID=%s\n", load, u.active, u.sub, file, u.pid, u.invocation), nil
 	case "daemon-reload", "reset-failed":
 	case "enable":
 		h.unit(name).enabled = true
@@ -267,7 +269,7 @@ func newFixture(t *testing.T) *fixture {
 	f := &fixture{T: t, out: &bytes.Buffer{}, infra: filepath.Join(root, "infra-origin"), releases: map[string]*Release{}, assets: map[int][]byte{}}
 	paths := Paths{Root: filepath.Join(root, "host")}
 	f.host = &fakeHost{t: t, paths: paths, units: map[string]*fakeUnit{}, users: map[string]*fakeUser{}, fail: map[string]string{}, nextPID: 100, hostKey: "k1", version: "257"}
-	f.host.units["nginx"] = &fakeUnit{active: "active", sub: "running", pid: 1}
+	f.host.units["nginx"] = &fakeUnit{active: "active", sub: "running", pid: 1, invocation: "nginx-1"}
 
 	srv := httptest.NewServer(http.HandlerFunc(f.github))
 	t.Cleanup(srv.Close)

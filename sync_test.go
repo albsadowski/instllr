@@ -427,6 +427,10 @@ func TestRollbackFailureIsReported(t *testing.T) {
 	v["MAIL_TOKEN"] = "rotated"
 	f.commit(map[string]string{"apps/api/secrets.enc.yaml": secrets("host", "t2", v)})
 	f.host.fail["systemctl restart"] = "broken"
+	f.at("restart:mail-"+service, func() error { // half a restart: stopped, not started
+		f.host.unit("mail-" + service).active = "inactive"
+		return nil
+	})
 	f.failSync("ROLLBACK INCOMPLETE")
 	f.host.fail = map[string]string{}
 	f.mustSync() // recovers first, then applies
