@@ -1,16 +1,18 @@
 package main
 
 import (
-	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io/ioutil"
-	"log"
+	"io/fs"
 	"os"
-	"os/exec"
+	"os/user"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type ConfRequire struct {
@@ -23,9 +25,15 @@ type EnvConf struct {
 	Require []string `json:"require"`
 }
 
+// SecretsConf lists the credentials one unit reads from $CREDENTIALS_DIRECTORY.
+type SecretsConf struct {
+	Require []string `json:"require"`
+}
+
 type Worker struct {
-	Name string   `json:"name"`
-	Run  []string `json:"run"`
+	Name    string      `json:"name"`
+	Run     []string    `json:"run"`
+	Secrets SecretsConf `json:"secrets"`
 }
 
 type Conf struct {
@@ -33,6 +41,7 @@ type Conf struct {
 	InstallStep []string      `json:"install"`
 	Run         []string      `json:"run"`
 	Env         EnvConf       `json:"env"`
+	Secrets     SecretsConf   `json:"secrets"`
 	Workers     []Worker      `json:"workers"`
 }
 
@@ -40,99 +49,117 @@ type InstllrConf struct {
 	GhToken string `json:"ghToken"`
 }
 
-func command(cmds ...string) *exec.Cmd {
-	cmd := exec.Command(cmds[0], cmds[1:]...)
-
-	nodePath := os.Getenv("NODE_PATH")
-	if nodePath != "" {
-		cmd.Env = append(cmd.Env, fmt.Sprintf("PATH=%s:$PATH", nodePath))
-	}
-
-	return cmd
-}
-
-func loadInstllrConfig() *InstllrConf {
-	cfgPath := filepath.Join(unsafeGet(os.UserHomeDir()), ".instllr.json")
-	_, err := os.Stat(cfgPath)
-
-	if err == nil {
-		content := unsafeGet(ioutil.ReadFile(cfgPath))
-		var cfg InstllrConf
-		unsafe(json.Unmarshal(content, &cfg))
-		return &cfg
-	}
-
-	return &InstllrConf{GhToken: os.Getenv("GH_TOKEN")}
-}
-
-func loadConfig(dir string) *Conf {
-	instllrJson := filepath.Join(dir, "instllr.json")
-	if _, err := os.Stat(instllrJson); err != nil {
-		log.Fatalf("instllr.json not found in %s, aborting", dir)
-	}
-
-	content, err := ioutil.ReadFile(instllrJson)
-	if err != nil {
-		log.Fatal("failed to open instllr.json", err)
-	}
-
-	var conf Conf
-	err = json.Unmarshal(content, &conf)
-	if err != nil {
-		log.Fatal("failed to unmarshal instllr.json", err)
-	}
-
-	if len(conf.Run) == 0 {
-		log.Fatal("invalid installr.json")
-	}
-
-	for _, r := range conf.Require {
-		if r.App == "" {
-			log.Fatal("invalid instllr.json")
+// loadInstllrConfig finds the GitHub token in ~/.instllr.json or GH_TOKEN.
+func (s *System) loadInstllrConfig() (*InstllrConf, error) {
+	home := s.Getenv("HOME")
+	if home == "" { // systemd system services have no HOME
+		if u, err := user.Current(); err == nil {
+			home = u.HomeDir
 		}
 	}
-
-	return &conf
+	content, err := os.ReadFile(filepath.Join(home, ".instllr.json"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return &InstllrConf{GhToken: s.Getenv("GH_TOKEN")}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var cfg InstllrConf
+	if json.Unmarshal(content, &cfg) != nil {
+		return nil, errors.New("~/.instllr.json is not valid JSON")
+	}
+	return &cfg, nil
 }
 
-func assertExists(executable string) string {
-	cmd := command("which", executable)
-
-	var out bytes.Buffer
-	cmd.Stdout = &out
-
-	err := cmd.Run()
-	if err != nil {
-		log.Fatalf("Dependency check: failed to check dependency: %s", executable)
+func parseConf(content []byte) (*Conf, error) {
+	var conf Conf
+	if err := json.Unmarshal(content, &conf); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", manifestName, err)
 	}
-
-	path := strings.TrimSpace(out.String())
-	fmt.Printf("Dependency check: %s found at %s", executable, path)
-
-	return path
+	if err := conf.validate(); err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", manifestName, err)
+	}
+	return &conf, nil
 }
 
-func getVersion(path string, conf ConfRequire) string {
-	if len(conf.Version) == 0 {
-		log.Fatalf("no version command specified for %s", conf.App)
+func (c *Conf) validate() error {
+	if len(c.Run) == 0 {
+		return errors.New("run is missing")
 	}
-
-	if conf.Version[0] != conf.App {
-		log.Fatalf("invalid dependency spec for %s", conf.App)
+	for _, r := range c.Require {
+		if r.App == "" {
+			return errors.New("require entry without app")
+		}
 	}
-
-	args := append([]string{path}, conf.Version[1:]...)
-	cmd := command(args...)
-
-	var out bytes.Buffer
-	cmd.Stdout = &out
-
-	err := cmd.Run()
-	if err != nil {
-		log.Fatalf("dependency check: failed to check version '%s': %s", path, err)
+	if err := validateSecretIDs("secrets", c.Secrets.Require); err != nil {
+		return err
 	}
+	seen := map[string]bool{}
+	for _, w := range c.Workers {
+		if err := validateServiceName(w.Name); err != nil {
+			return fmt.Errorf("worker: %w", err)
+		}
+		if seen[w.Name] {
+			return fmt.Errorf("worker %q is declared twice", w.Name)
+		}
+		seen[w.Name] = true
+		if len(w.Run) == 0 {
+			return fmt.Errorf("worker %q has no run command", w.Name)
+		}
+		if err := validateSecretIDs("worker "+w.Name+" secrets", w.Secrets.Require); err != nil {
+			return err
+		}
+	}
+	for _, id := range c.secretIDs() {
+		if slices.Contains(c.Env.Require, id) {
+			return fmt.Errorf("%s is required both as env and as a secret", id)
+		}
+	}
+	return nil
+}
 
-	return strings.TrimSpace(out.String())
+func validateSecretIDs(what string, ids []string) error {
+	seen := map[string]bool{}
+	for _, id := range ids {
+		if !secretIDRe.MatchString(id) {
+			return fmt.Errorf("%s: invalid credential name %q", what, id)
+		}
+		if seen[id] {
+			return fmt.Errorf("%s: %s is listed twice", what, id)
+		}
+		seen[id] = true
+	}
+	return nil
+}
+
+// secretIDs is the sorted union of what all units of the release declare.
+func (c *Conf) secretIDs() []string {
+	ids := slices.Clone(c.Secrets.Require)
+	for _, w := range c.Workers {
+		ids = append(ids, w.Secrets.Require...)
+	}
+	slices.Sort(ids)
+	return slices.Compact(ids)
+}
+
+// checkEnv verifies the public environment against the manifest.
+func (c *Conf) checkEnv(appEnv []string) error {
+	have := map[string]bool{}
+	for _, e := range appEnv {
+		key, _, _ := strings.Cut(e, "=")
+		have[key] = true
+	}
+	for _, r := range c.Env.Require {
+		if !have[r] {
+			return fmt.Errorf("required application env variable '%s' not found", r)
+		}
+	}
+	for _, id := range c.secretIDs() {
+		if have[id] {
+			return fmt.Errorf("%s is a declared secret and must not be set as public env", id)
+		}
+	}
+	return nil
 }
 
 var vreplacer = strings.NewReplacer(
@@ -141,73 +168,103 @@ var vreplacer = strings.NewReplacer(
 	"\r", "",
 )
 
-func cmpVersion(v1 string, v2 string) int {
-	v1clean := strings.Split(vreplacer.Replace(v1), ".")
-	v2clean := strings.Split(vreplacer.Replace(v2), ".")
-
-	if len(v1clean) != len(v2clean) {
-		log.Fatalf("incompatible version format: %s vs %s", v1, v2)
-	}
-
-	for ix, v := range v1clean {
-		vint := unsafeGet(strconv.Atoi(v))
-		v2int := unsafeGet(strconv.Atoi(v2clean[ix]))
-
-		if vint < v2int {
-			return -1
-		}
-
-		if vint > v2int {
-			break
-		}
-	}
-
-	for ix, v := range v1clean {
-		vint := unsafeGet(strconv.Atoi(v))
-		v2int := unsafeGet(strconv.Atoi(v2clean[ix]))
-
-		if vint != v2int {
-			return 1
-		}
-	}
-
-	return 0
-}
-
-func assertVersion(ver string, minv string) {
-	if cmpVersion(ver, minv) < 0 {
-		log.Fatalf("min version required: %s, found: %s", minv, ver)
-	}
-}
-
-func resolveDeps(require []ConfRequire) *map[string]string {
-	deps := make(map[string]string)
-
-	for _, r := range require {
-		path := assertExists(r.App)
-		version := getVersion(path, r)
-		fmt.Printf("Dependency check: %s version: %s\n", r.App, version)
-
-		assertVersion(version, r.MinVersion)
-		fmt.Printf("Dependency check: %s OK\n", r.App)
-
-		deps[r.App] = path
-	}
-
-	return &deps
-}
-
-func checkEnv(conf EnvConf, appEnv []string) {
-	for _, r := range conf.Require {
-		found := false
-		for _, e := range appEnv {
-			if strings.HasPrefix(e, fmt.Sprintf("%s=", r)) {
-				found = true
-				break
+func cmpVersion(v1 string, v2 string) (int, error) {
+	parse := func(v string) ([]int, error) {
+		var out []int
+		for _, p := range strings.Split(vreplacer.Replace(v), ".") {
+			n, err := strconv.Atoi(p)
+			if err != nil {
+				return nil, fmt.Errorf("version %q is not numeric", strings.TrimSpace(v))
 			}
+			out = append(out, n)
 		}
-		if !found {
-			log.Fatalf("required application env variable '%s' not found", r)
-		}
+		return out, nil
 	}
+	a, err := parse(v1)
+	if err != nil {
+		return 0, err
+	}
+	b, err := parse(v2)
+	if err != nil {
+		return 0, err
+	}
+	if len(a) != len(b) {
+		return 0, fmt.Errorf("incompatible version format: %s vs %s", v1, v2)
+	}
+	return slices.Compare(a, b), nil
+}
+
+// checkUpgrade allows identical tags without parsing them and blocks downgrades.
+func checkUpgrade(installed, wanted string) error {
+	if installed == "" || installed == wanted {
+		return nil
+	}
+	c, err := cmpVersion(wanted, installed)
+	if err != nil {
+		return fmt.Errorf("cannot tell whether %s is newer than the installed %s: %w", wanted, installed, err)
+	}
+	if c < 0 {
+		return fmt.Errorf("refusing to downgrade from %s to %s; publish a newer release instead", installed, wanted)
+	}
+	return nil
+}
+
+// releaseEnv is the whole environment visible to release-provided commands.
+func releaseEnv(acc *Account, searchPath string) []string {
+	return []string{
+		"PATH=" + searchPath,
+		"HOME=" + acc.Home,
+		"USER=" + acc.Name,
+		"LOGNAME=" + acc.Name,
+		"LANG=C.UTF-8",
+	}
+}
+
+func searchPath(nodePath string) string {
+	if nodePath == "" {
+		return trustedPath
+	}
+	return nodePath + ":" + trustedPath
+}
+
+// resolveDeps finds the declared dependencies without executing any of them.
+func resolveDeps(require []ConfRequire, path string) (map[string]string, error) {
+	deps := make(map[string]string)
+	for _, r := range require {
+		p, err := lookPath(r.App, path)
+		if err != nil {
+			return nil, fmt.Errorf("dependency check: %w", err)
+		}
+		deps[r.App] = p
+	}
+	return deps, nil
+}
+
+// checkDeps runs the release's version commands as the service account.
+func (s *System) checkDeps(ctx context.Context, require []ConfRequire, deps map[string]string, acc *Account, path string) error {
+	for _, r := range require {
+		if len(r.Version) == 0 {
+			return fmt.Errorf("dependency check: no version command specified for %s", r.App)
+		}
+		if r.Version[0] != r.App {
+			return fmt.Errorf("dependency check: invalid version command for %s", r.App)
+		}
+		out, err := s.Run.Run(ctx, Cmd{
+			Name: deps[r.App], Args: r.Version[1:], Env: releaseEnv(acc, path), Dir: "/",
+			User: acc, Timeout: time.Minute, MaxOutput: 64 << 10,
+		})
+		if err != nil {
+			return fmt.Errorf("dependency check: version of %s: %w", r.App, err)
+		}
+		version := strings.TrimSpace(string(out))
+		c, err := cmpVersion(version, r.MinVersion)
+		if err != nil {
+			return fmt.Errorf("dependency check: %s: %w", r.App, err)
+		}
+		if c < 0 {
+			return fmt.Errorf("dependency check: %s: min version required: %s, found: %s", r.App, r.MinVersion, version)
+		}
+		s.printf("Dependency check: %s %s OK (%s)\n", r.App, version, deps[r.App])
+	}
+	return nil
 }

@@ -1,4 +1,4 @@
-.PHONY: clean build package
+.PHONY: clean build package test test-vm
 
 all: build
 
@@ -10,7 +10,7 @@ GO		=	go
 NAME	=	instllr
 BIN		=	./bin
 
-GO_SRC	=	$(shell find ./ -type f -name '*.go')
+GO_SRC	=	$(wildcard *.go) $(wildcard templates/*) go.mod go.sum
 
 clean:
 	$(RM) $(BIN)
@@ -25,4 +25,12 @@ $(BIN):
 	$(MKD) $(BIN)
 
 $(BIN)/$(NAME): $(GO_SRC)
-	CGO_ENABLED=0 $(GO) build -o $(BIN)/$(NAME) $(GO_SRC)
+	CGO_ENABLED=0 $(GO) build -o $(BIN)/$(NAME) .
+
+test:
+	$(GO) vet ./...
+	$(GO) test ./...
+
+# Opt-in, see test/vm/run.sh for requirements.
+test-vm:
+	./test/vm/run.sh

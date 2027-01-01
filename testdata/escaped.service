@@ -1,0 +1,20 @@
+[Service]
+WorkingDirectory=/opt/x
+ExecStart="/opt/x/my app" "$$HOME" "50%%" "a \"b\" \\c" ";" "" "it's" "żółć"
+Restart=always
+StandardOutput=syslog
+StandardError=syslog
+SyslogIdentifier=api.example.com
+User=998
+Group=997
+Environment="A=say \"hi\""
+Environment="B=100%%h"
+Environment="C=back\\slash $HOME"
+Environment=D=
+Environment="E='single'"
+LoadCredentialEncrypted=A_KEY:/c/A_KEY
+LoadCredentialEncrypted=Z_TOKEN:/c/Z_TOKEN
+
+
+[Install]
+WantedBy=multi-user.target

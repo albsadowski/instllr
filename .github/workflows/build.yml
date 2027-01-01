@@ -23,7 +23,7 @@ jobs:
         GOPATH: /home/runner/work/instllr/go
 
     - name: Run Tests
-      run: go test
+      run: go vet ./... && go test ./...
       env:
         GOPATH: /home/runner/work/instllr/go
 

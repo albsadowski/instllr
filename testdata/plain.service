@@ -1,0 +1,15 @@
+[Service]
+WorkingDirectory=/home/api.example.com/o-r-v1
+ExecStart=/opt/node/bin/node main.js --dir=/home/api.example.com/o-r-v1/data
+Restart=always
+StandardOutput=syslog
+StandardError=syslog
+SyslogIdentifier=api.example.com
+User=998
+Group=997
+Environment=NODE_ENV=production
+Environment="URL=http://localhost:80/?a=b"
+
+
+[Install]
+WantedBy=multi-user.target

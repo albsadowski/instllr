@@ -1,18 +1,16 @@
 package main
 
 import (
-	"bytes"
+	"context"
 	"embed"
+	"errors"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"os"
-	"os/exec"
-	"path/filepath"
+	"os/signal"
 	"strings"
-	"text/template"
+	"syscall"
 
-	cp "github.com/otiai10/copy"
 	"github.com/urfave/cli/v2"
 )
 
@@ -43,422 +41,72 @@ var (
 	}
 )
 
-func unsafeGet[T interface{}](value T, err error) T {
-	if err != nil {
-		log.Fatal(err)
-	}
-
-	return value
-}
-
-func unsafe(err error) {
-	if err != nil {
-		log.Fatal(err)
-	}
-}
-
-func ensureUser(appName string) (int, int) {
-	uid, err := id(appName, "-u")
-
-	if err == nil {
-		fmt.Printf("User '%s' already exists\n", appName)
-		gid := unsafeGet(id(appName, "-g"))
-
-		return uid, gid
-	}
-
-	cmd := exec.Command("useradd", "-mrU", appName)
-
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-
-	unsafe(cmd.Run())
-
-	return unsafeGet(id(appName, "-u")), unsafeGet(id(appName, "-g"))
-}
-
-func systemdConf(name string) string {
-	return fmt.Sprintf("/etc/systemd/system/%s.service", name)
-}
-
-func nginxConf(host string) string {
-	return fmt.Sprintf("/etc/nginx/sites-enabled/%s.conf", host)
-}
-
-func serviceTemplate(deps *map[string]string, name string, runCmd []string, appEnv []string, targetDir string, uid int, gid int) {
-	var run []string
-	cmdPath, found := (*deps)[runCmd[0]]
-	if !found {
-		fmt.Printf("warn: command path not resolved %s\n", runCmd[0])
-		run = runCmd
-	} else {
-		run = append([]string{cmdPath}, runCmd[1:]...)
-	}
-
-	for i := range run {
-		run[i] = strings.Replace(run[i], "{WD}", targetDir, -1)
-	}
-
-	t := unsafeGet(template.ParseFS(templates, "templates/service.template"))
-
-	data := struct {
-		AppName    string
-		ExecStart  string
-		Env        []string
-		WorkingDir string
-		Uid        int
-		Gid        int
-	}{
-		AppName:    name,
-		ExecStart:  strings.Join(run, " "),
-		Env:        appEnv,
-		WorkingDir: targetDir,
-		Uid:        uid,
-		Gid:        gid,
-	}
-
-	f := unsafeGet(os.Create(systemdConf(name)))
-	unsafe(t.Execute(f, data))
-}
-
-func validateServerNames(host string, serverNames []string) error {
-	if len(serverNames) > 0 && host == "" {
-		return fmt.Errorf("--server-name requires --host")
-	}
-	for _, name := range serverNames {
-		literal := strings.TrimPrefix(name, "*.")
-		if literal == "" {
-			return fmt.Errorf("invalid server name %q: expected a literal name or leading wildcard", name)
-		}
-		for _, c := range literal {
-			if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_' {
-				continue
-			}
-			return fmt.Errorf("invalid server name %q: expected a literal name or leading wildcard", name)
-		}
-	}
-	return nil
-}
-
-func renderProxyTemplate(host string, serverNames []string, upstreamHost string, upstreamPort int, ws bool) ([]byte, error) {
-	if err := validateServerNames(host, serverNames); err != nil {
-		return nil, err
-	}
-	t, err := template.ParseFS(templates, "templates/nginx.template")
-	if err != nil {
-		return nil, err
-	}
-
-	redirectHost := host
-	if len(serverNames) == 0 {
-		serverNames = []string{host}
-	} else {
-		redirectHost = "$host"
-	}
-
-	data := struct {
-		Host         string
-		ServerNames  string
-		RedirectHost string
-		UpstreamPort int
-		UpstreamHost string
-		WS           bool
-	}{
-		Host:         host,
-		ServerNames:  strings.Join(serverNames, " "),
-		RedirectHost: redirectHost,
-		UpstreamPort: upstreamPort,
-		UpstreamHost: upstreamHost,
-		WS:           ws,
-	}
-	var buf bytes.Buffer
-	if err := t.Execute(&buf, data); err != nil {
-		return nil, err
-	}
-	return buf.Bytes(), nil
-}
-
-func proxyTemplate(host string, serverNames []string, upstreamHost string, upstreamPort int, ws bool) {
-	config := unsafeGet(renderProxyTemplate(host, serverNames, upstreamHost, upstreamPort, ws))
-
-	logsDir := fmt.Sprintf("/var/log/%s", host)
-	if _, err := os.Stat(logsDir); err != nil {
-		unsafe(os.MkdirAll(logsDir, 0777))
-	}
-
-	certsDir := fmt.Sprintf("/etc/letsencrypt/live/%s", host)
-	if _, err := os.Stat(certsDir); err != nil {
-		fmt.Printf("warning: certs directory '%s' does not exist\n", certsDir)
-	}
-
-	unsafe(os.WriteFile(nginxConf(host), config, 0666))
-}
-
-func removeOldVersions(host string, s *Service, r *Release) {
-	dirPath := filepath.Join("/home", host)
-	files := unsafeGet(ioutil.ReadDir(dirPath))
-	prefix := fmt.Sprintf("%s-%s", s.Owner, s.Repo)
-
-	for _, file := range files {
-		name := file.Name()
-		if !file.IsDir() || !strings.HasPrefix(name, prefix) {
-			continue
-		}
-
-		tag := name[len(prefix)+1:]
-		if cmpVersion(r.Tag, tag) > 0 {
-			dir := filepath.Join(dirPath, name)
-			fmt.Printf("Removing directory: %s\n", dir)
-			unsafe(os.RemoveAll(dir))
-		}
-	}
-}
-
-func install(
-	s *Service,
-	r *Release,
-	conf *Conf,
-	deps *map[string]string,
-	appEnv []string,
-	src string,
-	name string,
-	host string,
-	serverNames []string,
-	upstreamHost string,
-	upstreamPort int,
-	ws bool) {
-	uid, gid := ensureUser(name)
-
-	targetDir := filepath.Join("/home", name, fmt.Sprintf("%s-%s-%s", s.Owner, s.Repo, r.Tag))
-	if _, err := os.Stat(targetDir); err == nil {
-		unsafe(os.RemoveAll(targetDir))
-	}
-
-	unsafe(os.MkdirAll(targetDir, 0777))
-
-	fmt.Printf("Installing at the target directory: %s\n", targetDir)
-	unsafe(cp.Copy(src, targetDir))
-
-	if len(conf.InstallStep) > 0 {
-		var cmd *exec.Cmd
-		path, found := (*deps)[conf.InstallStep[0]]
-		if !found {
-			fmt.Printf("warn: path not resolved for %s\n", conf.InstallStep[0])
-			cmd = command(conf.InstallStep...)
-		} else {
-			args := append([]string{path}, conf.InstallStep[1:]...)
-			cmd = command(args...)
-		}
-
-		cmd.Dir = targetDir
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-
-		err := cmd.Run()
-		if err != nil {
-			log.Fatalf("install step '%s' failed, aborting\n", strings.Join(conf.InstallStep, " "))
-		}
-	}
-
-	chown(targetDir, name)
-	serviceTemplate(deps, name, conf.Run, appEnv, targetDir, uid, gid)
-	if host != "" {
-		proxyTemplate(host, serverNames, upstreamHost, upstreamPort, ws)
-	}
-}
-
-func workerName(w *Worker, name string) string {
-	return fmt.Sprintf("%s-%s", w.Name, name)
-}
-
-func installWorker(
-	s *Service,
-	r *Release,
-	deps *map[string]string,
-	appEnv []string,
-	name string,
-	w *Worker) {
-	uid, gid := ensureUser(name)
-	targetDir := filepath.Join("/home", name, fmt.Sprintf("%s-%s-%s", s.Owner, s.Repo, r.Tag))
-	serviceTemplate(deps, workerName(w, name), w.Run, appEnv, targetDir, uid, gid)
-}
-
-func parseArgs(args cli.Args) (Command, *Service) {
+func parseArgs(args cli.Args) (Command, *Service, error) {
 	if args.Len() > 2 || args.Len() == 0 {
-		log.Fatal("one or two arguments expected")
+		return 0, nil, errors.New("one or two arguments expected")
 	}
 
 	c, ok := commands[strings.ToLower(args.First())]
 	if !ok {
-		log.Fatalf("invalid command: %s\n", args.First())
+		return 0, nil, fmt.Errorf("invalid command: %s", args.First())
+	}
+	if c != Install {
+		return c, nil, nil
 	}
 
-	if c == Install {
-		arg := args.Get(1)
-		var tag string
-		tagsplit := strings.Split(arg, ":")
-		if len(tagsplit) > 2 {
-			log.Fatalf("invalid argument: %s\n", arg)
-		} else if len(tagsplit) == 2 {
-			tag = tagsplit[1]
-		} else {
-			tag = "latest"
-		}
-
-		split := strings.Split(tagsplit[0], "/")
-		if len(split) != 2 {
-			log.Fatalf("invalid argument: %s\n", arg)
-		}
-
-		return c, &Service{
-			Owner: split[0],
-			Repo:  split[1],
-			Tag:   tag,
-		}
+	source, tag, tagged := strings.Cut(args.Get(1), ":")
+	if !tagged {
+		tag = "latest"
 	}
-
-	return c, nil
+	s, err := parseSource(source)
+	if err != nil || strings.Contains(tag, ":") {
+		return 0, nil, fmt.Errorf("invalid argument: %s", args.Get(1))
+	}
+	s.Tag = tag
+	return c, s, nil
 }
 
-func storageDir() string {
-	dir := "/var/local/instllr"
-	if _, err := os.Stat(dir); err != nil {
-		unsafe(os.MkdirAll(dir, 0777))
-	}
-	return dir
-}
-
-func storeVersion(host string, r *Release) {
-	path := filepath.Join(storageDir(), host)
-	if _, err := os.Stat(path); err == nil {
-		unsafe(os.Remove(path))
-	}
-
-	unsafe(os.WriteFile(path, []byte(r.Tag), 0666))
-}
-
-func checkInstalledVersion(name string, r *Release) string {
-	bs, err := os.ReadFile(filepath.Join(storageDir(), name))
+// readEnvFile keeps the historical format: one assignment per line. Comments
+// were always ignored by systemd.
+func readEnvFile(path string) ([]string, error) {
+	bs, err := os.ReadFile(path)
 	if err != nil {
-		return ""
+		return nil, fmt.Errorf("error reading app env file: %w", err)
 	}
-
-	ver := string(bs)
-	assertVersion(r.Tag, string(bs))
-	return ver
-}
-
-func validateAssets(release *Release, assetName string) {
-	if assetName == "" {
-		if len(release.Assets) != 1 {
-			log.Fatalf("Expected exactly one release asset, found %d", len(release.Assets))
-		}
-	} else {
-		asset := release.GetAsset(assetName)
-		if asset == nil {
-			log.Fatal("asset not found")
+	var env []string
+	for _, line := range strings.Split(string(bs), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" && line[0] != '#' && line[0] != ';' {
+			env = append(env, line)
 		}
 	}
+	return env, nil
 }
 
-func installCmd(s *Service, appEnv []string, name string, host string, serverNames []string, upstreamHost string, upstreamPort int, assetName string, ws bool, tmpDirBase string) {
-	fmt.Printf("Installing %s\n", s.String())
-
-	cfg := loadInstllrConfig()
-	release := getGitHubRelease(cfg, s)
-	validateAssets(release, assetName)
-
-	currVer := checkInstalledVersion(name, release)
-	if currVer == release.Tag {
-		log.Fatalf("Version %s already installed\n", currVer)
+// unquoteEnv accepts the KEY="value" and "KEY=value" spellings that systemd
+// used to unquote when lines were copied into the unit verbatim.
+func unquoteEnv(e string) string {
+	unquote := func(s string) string {
+		if len(s) < 2 || s[0] != s[len(s)-1] || s[0] != '"' && s[0] != '\'' {
+			return s
+		}
+		inner := s[1 : len(s)-1]
+		if s[0] == '"' {
+			inner = strings.NewReplacer(`\\`, `\`, `\"`, `"`).Replace(inner)
+		}
+		return inner
 	}
-
-	dir := tmpDir(tmpDirBase)
-	defer os.RemoveAll(dir)
-
-	assetpath := fetchReleaseAsset(cfg, release.GetAsset(assetName), dir)
-	fmt.Printf("Asset: %s\n", assetpath)
-
-	untar(assetpath, dir)
-	unsafe(os.Remove(assetpath))
-
-	appCfg := loadConfig(dir)
-	deps := resolveDeps(appCfg.Require)
-	checkEnv(appCfg.Env, appEnv)
-
-	cmd := exec.Command("systemctl", "stop", name)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Run()
-
-	for _, w := range appCfg.Workers {
-		cmd = exec.Command("systemctl", "stop", workerName(&w, name))
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		cmd.Run()
+	e = unquote(e)
+	key, value, ok := strings.Cut(e, "=")
+	if !ok {
+		return e
 	}
-
-	install(s, release, appCfg, deps, appEnv, dir, name, host, serverNames, upstreamHost, upstreamPort, ws)
-	for _, w := range appCfg.Workers {
-		installWorker(s, release, deps, appEnv, name, &w)
-	}
-
-	storeVersion(name, release)
-	removeOldVersions(name, s, release)
-
-	cmd = exec.Command("systemctl", "daemon-reload")
-	cmd.Stderr = os.Stderr
-	cmd.Run()
-
-	cmd = exec.Command("systemctl", "enable", "--now", name)
-	cmd.Stderr = os.Stderr
-	cmd.Run()
-
-	for _, w := range appCfg.Workers {
-		cmd = exec.Command("systemctl", "enable", "--now", workerName(&w, name))
-		cmd.Stderr = os.Stderr
-		cmd.Run()
-	}
-
-	if host != "" {
-		cmd = exec.Command("systemctl", "restart", "nginx")
-		cmd.Stderr = os.Stderr
-		cmd.Run()
-	}
-
-	fmt.Printf("\n%s has been installed successfully!\n", name)
+	return key + "=" + unquote(value)
 }
 
-func uninstallCmd(name string, host string) {
-	fmt.Printf("Uninstalling %s\n", name)
+func newApp() *cli.App { return newAppWith(defaultSystem()) }
 
-	fmt.Printf("Stopping %s\n", name)
-	cmd := exec.Command("systemctl", "stop", name)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Run()
-
-	fmt.Printf("Disabling %s\n", name)
-	cmd = exec.Command("systemctl", "disable", name)
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	cmd.Run()
-
-	fmt.Printf("Removing config files: %s\n", name)
-	os.Remove(systemdConf(name))
-	os.Remove(filepath.Join(storageDir(), name))
-
-	if host != "" {
-		os.Remove(nginxConf(host))
-		fmt.Println("Restarting nginx")
-		cmd = exec.Command("systemctl", "restart", "nginx")
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		cmd.Run()
-	}
-}
-
-func newApp() *cli.App {
+func newAppWith(sys *System) *cli.App {
 	var host string
 	var serverNames cli.StringSlice
 	var name string
@@ -537,44 +185,42 @@ func newApp() *cli.App {
 			},
 		},
 		Action: func(ctx *cli.Context) error {
-			c, s := parseArgs(ctx.Args())
+			c, svc, err := parseArgs(ctx.Args())
+			if err != nil {
+				return err
+			}
 			serviceName := name
 			if serviceName == "" {
 				serviceName = host
 			}
-
-			if c == Install {
-				if upstreamPort == 0 {
-					log.Fatalf("invalid upstream port: %d\n", upstreamPort)
-				}
-				if host == "" && name == "" {
-					log.Fatal("both host and name are empty")
-				}
-				if upstreamHost == "" {
-					upstreamHost = "127.0.0.1"
-				}
-
-				env := appEnv.Value()
-				if appEnvFile != "" {
-					bs, err := os.ReadFile(appEnvFile)
-					if err != nil {
-						log.Fatalf("error reading app env file: %s\n", err)
-					}
-
-					lines := strings.Split(string(bs), "\n")
-					for _, line := range lines {
-						if line != "" {
-							env = append(env, line)
-						}
-					}
-				}
-
-				installCmd(s, env, serviceName, host, serverNames.Value(), upstreamHost, upstreamPort, assetName, ws, tmpDirBase)
-			} else if c == Uninstall {
-				uninstallCmd(serviceName, host)
+			if serviceName == "" {
+				return errors.New("both host and name are empty")
+			}
+			if c == Uninstall {
+				return sys.uninstall(ctx.Context, serviceName, host)
 			}
 
-			return nil
+			if upstreamPort == 0 {
+				return fmt.Errorf("invalid upstream port: %d", upstreamPort)
+			}
+			if upstreamHost == "" {
+				upstreamHost = defaultUpstream
+			}
+			env := appEnv.Value()
+			if appEnvFile != "" {
+				lines, err := readEnvFile(appEnvFile)
+				if err != nil {
+					return err
+				}
+				env = append(env, lines...)
+			}
+			for i := range env {
+				env[i] = unquoteEnv(env[i])
+			}
+			return sys.install(ctx.Context, installOptions{
+				service: svc, env: env, name: serviceName, host: host, serverNames: serverNames.Value(),
+				upstreamHost: upstreamHost, upstreamPort: upstreamPort, assetName: assetName, ws: ws, tmpDir: tmpDirBase,
+			})
 		},
 	}
 
@@ -582,5 +228,10 @@ func newApp() *cli.App {
 }
 
 func main() {
-	unsafe(newApp().Run(os.Args))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := newApp().RunContext(ctx, os.Args); err != nil {
+		stop()
+		log.Fatal(err)
+	}
 }

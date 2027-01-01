@@ -8,6 +8,7 @@ SyslogIdentifier={{ .AppName }}
 User={{ .Uid }}
 Group={{ .Gid }}
 {{range .Env}}Environment={{ . }}
+{{ end }}{{range .Credentials}}LoadCredentialEncrypted={{ . }}
 {{ end }}
 
 [Install]
