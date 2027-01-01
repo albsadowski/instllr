@@ -47,7 +47,8 @@ EOF
 fi
 
 say "booting"
-rm -f run.qcow2
+rm -f run.qcow2 serial.log offline.log
+run=$(cat /proc/sys/kernel/random/uuid) # proves that the offline result is from this run
 qemu-img create -q -f qcow2 -b prepared.qcow2 -F qcow2 run.qcow2
 qemu run.qcow2 "$net" serial.log &
 wait_ssh
@@ -55,13 +56,13 @@ tar -C /payload -c . | ssh_guest 'mkdir -p /payload && tar -C /payload -x'
 status=0
 ssh_guest 'sh /payload/guest.sh scenario' || status=$?
 if [ $status = 0 ]; then
-	ssh_guest 'sh /payload/guest.sh prepare-offline; sync; systemctl poweroff' || true
+	ssh_guest "sh /payload/guest.sh prepare-offline $run; sync; systemctl poweroff" || true
 	wait
 	say "reboot without a network device, GitHub, Git origin, sops or age key"
 	qemu run.qcow2 '-nic none' offline.log &
-	for _ in $(seq 90); do grep -q 'OFFLINE-RESULT' offline.log 2>/dev/null && break; sleep 1; done
+	for _ in $(seq 90); do grep -q "OFFLINE-RESULT $run" offline.log 2>/dev/null && break; sleep 1; done
 	sed -n 's/\r$//; s/^.*OFFLINE: /  /p' offline.log
-	grep -q 'OFFLINE-RESULT pass' offline.log || { echo "offline boot failed"; tail -30 offline.log; status=1; }
+	grep -q "OFFLINE-RESULT $run pass" offline.log || { echo "offline boot failed"; tail -30 offline.log; status=1; }
 fi
 say "done"
 rm -f run.qcow2

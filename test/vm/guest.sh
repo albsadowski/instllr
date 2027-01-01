@@ -10,7 +10,7 @@ mail=mail-api.example.com
 canary=CANARY-7f3a91
 
 title() { printf '== [%s] %s\n' "$(date +%T)" "$*"; }
-ok() { printf '  ok  %s\n' "$*"; }
+ok() { printf '  ok  [%s] %s\n' "$(date +%T)" "$*"; }
 fail() { printf '  FAIL %s\n' "$*"; [ ! -f /tmp/out ] || cat /tmp/out; exit 1; }
 expect() { d=$1; shift; if "$@" >/tmp/check 2>&1; then ok "$d"; else cat /tmp/check; fail "$d"; fi; }
 refuse() { # description, expected message, command...
@@ -259,7 +259,7 @@ check() { if sh -c "\$2"; then say "ok  \$1"; else say "FAIL \$1"; result=fail; 
 check "main service reads its credential" "curl -s http://127.0.0.1:8080/ | grep -q $(sha ' pa"ss=100%%$x\\żółć\n')"
 check "worker was started in this boot and reads its credential" "test /home/$api/mail.json -nt /proc/1 && grep -q $(sha $canary-2) /home/$api/mail.json"
 check "adopted service reads its credential" "curl -s http://127.0.0.1:8090/ | grep -q $(sha $canary-3)"
-echo "OFFLINE-RESULT \$result" >/dev/ttyS0
+echo "OFFLINE-RESULT $1 \$result" >/dev/ttyS0
 EOF
 	chmod 755 /usr/local/bin/offline-check
 	cat >/etc/systemd/system/offline-check.service <<EOF
@@ -277,5 +277,5 @@ EOF
 
 case $1 in
 scenario) scenario ;;
-prepare-offline) prepare_offline ;;
+prepare-offline) prepare_offline "$2" ;;
 esac
