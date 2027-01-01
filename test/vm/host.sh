@@ -1,23 +1,25 @@
 #!/bin/sh
-# Runs inside the container: prepares the guest disk once, then boots a
-# throwaway overlay, runs the scenario and reboots it without any network.
+# Runs inside the container: prepares the guest disk once, then runs each
+# scenario on its own throwaway overlay, two at a time. The main one is rebooted
+# without any network at the end.
 set -eu
 cd /vm
 say() { echo "== [$(date +%T)] $*"; }
 image=https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2
 
 qemu() { # disk nic serial-file
-	qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 1024 -nographic -monitor none -serial "file:$3" \
+	qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -m 512 -nographic -monitor none -serial "file:$3" \
 		-drive "file=$1,if=virtio,cache=unsafe" -drive file=seed.iso,if=virtio,format=raw,readonly=on -device virtio-rng-pci $2
 }
-ssh_guest() {
-	ssh -q -i key -p 2222 -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=3 root@127.0.0.1 "$@"
+ssh_guest() { # uses $port
+	ssh -q -i key -p $port -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=3 root@127.0.0.1 "$@"
 }
-wait_ssh() {
+wait_ssh() { # serial-file
 	for _ in $(seq 90); do ssh_guest true 2>/dev/null && return; sleep 1; done
-	echo "guest did not boot"; tail -50 serial.log; exit 1
+	echo "guest did not boot"; tail -50 $1; exit 1
 }
-net='-nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:2222-:22'
+nic() { echo "-nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:$port-:22"; }
+port=2222
 
 if [ ! -f prepared.qcow2 ]; then
 	say "preparing the guest disk (first run only)"
@@ -39,31 +41,56 @@ EOF
 		echo "pass BASE_IMAGE=/path/to/$(basename $image), downloaded from $image"; exit 1
 	fi
 	cp /base.qcow2 building.qcow2
-	qemu building.qcow2 "$net" serial.log &
-	wait_ssh
+	qemu building.qcow2 "$(nic)" serial.log &
+	wait_ssh serial.log
 	ssh_guest 'cloud-init status --wait >/dev/null; command -v nginx git curl xz && touch /etc/cloud/cloud-init.disabled && sync && systemctl poweroff' || true
 	wait
 	mv building.qcow2 prepared.qcow2
 fi
 
-say "booting"
-rm -f run.qcow2 serial.log offline.log
-run=$(cat /proc/sys/kernel/random/uuid) # proves that the offline result is from this run
-qemu-img create -q -f qcow2 -b prepared.qcow2 -F qcow2 run.qcow2
-qemu run.qcow2 "$net" serial.log &
-wait_ssh
-tar -C /payload -c . | ssh_guest 'mkdir -p /payload && tar -C /payload -x'
-status=0
-ssh_guest 'sh /payload/guest.sh scenario' || status=$?
-if [ $status = 0 ]; then
-	ssh_guest "sh /payload/guest.sh prepare-offline $run; sync; systemctl poweroff" || true
-	wait
-	say "reboot without a network device, GitHub, Git origin, sops or age key"
-	qemu run.qcow2 '-nic none' offline.log &
-	for _ in $(seq 90); do grep -q "OFFLINE-RESULT $run" offline.log 2>/dev/null && break; sleep 1; done
-	sed -n 's/\r$//; s/^.*OFFLINE: /  /p' offline.log
-	grep -q "OFFLINE-RESULT $run pass" offline.log || { echo "offline boot failed"; tail -30 offline.log; status=1; }
-fi
-say "done"
-rm -f run.qcow2
-exit $status
+vm() { # scenario port
+	name=$1 port=$2 disk=run-$1.qcow2 status=0
+	rm -f $disk $name.log offline.log
+	run=$(cat /proc/sys/kernel/random/uuid) # proves that the offline result is from this run
+	qemu-img create -q -f qcow2 -b prepared.qcow2 -F qcow2 $disk
+	qemu $disk "$(nic)" $name.log &
+	say "$name: booting"
+	wait_ssh $name.log
+	tar -C /payload -c . | ssh_guest 'mkdir -p /payload && tar -C /payload -x'
+	ssh_guest "sh /payload/guest.sh $name" || status=$?
+	if [ $status = 42 ]; then # the scenario continues after a restart of the guest
+		ssh_guest 'sync; systemctl reboot' || true
+		sleep 5
+		wait_ssh $name.log
+		status=0; ssh_guest "sh /payload/guest.sh $name-rebooted" || status=$?
+	fi
+	if [ $status != 0 ] || [ $name != scenario ]; then
+		ssh_guest 'systemctl poweroff' || true
+		wait
+	else
+		ssh_guest "sh /payload/guest.sh prepare-offline $run; sync; systemctl poweroff" || true
+		wait
+		say "reboot without a network device, GitHub, Git origin, sops or age key"
+		qemu $disk '-nic none' offline.log &
+		for _ in $(seq 90); do grep -q "OFFLINE-RESULT $run" offline.log 2>/dev/null && break; sleep 1; done
+		sed -n 's/\r$//; s/^.*OFFLINE: /  /p' offline.log
+		grep -q "OFFLINE-RESULT $run pass" offline.log || { echo "offline boot failed"; tail -30 offline.log; status=1; }
+		kill $!; wait || true
+	fi
+	rm -f $disk
+	say "$name: exit $status"
+	return $status
+}
+
+# Output is printed per VM, so that the parallel runs stay readable.
+( vm scenario 2222 ) >scenario.out 2>&1 & first=$!
+second=0
+for name in ownership recovery ${PREVIOUS:+upgrade}; do
+	( vm $name 2223 ) 2>&1 || second=1
+done
+result=0
+wait $first || result=1
+cat scenario.out
+[ $second = 0 ] || result=1
+say "done, exit $result"
+exit $result
