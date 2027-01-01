@@ -103,16 +103,14 @@ func (s *System) planHost(ctx context.Context, b *Bootstrap, cfg *InstllrConf, s
 	var apps []*preparedApp
 	var errs []error
 	releases := map[string]*Release{}
-	unitOwner := map[string]string{}
-	for id, r := range records {
-		for _, u := range r.Units {
-			unitOwner[u.Name] = id
-		}
+	owned, err := s.ownership(records)
+	if err != nil {
+		return nil, err
 	}
 	claimed := map[string]string{}
 	for i := range snap.Apps {
 		spec := &snap.Apps[i]
-		p, err := s.planOne(ctx, b, cfg, spec, records[spec.ID], releases, slices.Contains(adopt, spec.ID))
+		p, err := s.planOne(ctx, b, cfg, spec, records[spec.ID], releases, owned, slices.Contains(adopt, spec.ID))
 		if err != nil {
 			errs = append(errs, fmt.Errorf("app %s: %w", spec.ID, err))
 			continue
@@ -120,8 +118,6 @@ func (s *System) planHost(ctx context.Context, b *Bootstrap, cfg *InstllrConf, s
 		for _, u := range p.target.units {
 			if other, ok := claimed[u.name]; ok {
 				errs = append(errs, fmt.Errorf("apps %s and %s both generate unit %s", other, spec.ID, u.name))
-			} else if owner, ok := unitOwner[u.name]; ok && owner != spec.ID {
-				errs = append(errs, fmt.Errorf("app %s: unit %s belongs to app %s", spec.ID, u.name, owner))
 			}
 			claimed[u.name] = spec.ID
 		}
@@ -130,7 +126,7 @@ func (s *System) planHost(ctx context.Context, b *Bootstrap, cfg *InstllrConf, s
 	return apps, errors.Join(errs...)
 }
 
-func (s *System) planOne(ctx context.Context, b *Bootstrap, cfg *InstllrConf, spec *AppSpec, rec *Record, releases map[string]*Release, adopt bool) (*preparedApp, error) {
+func (s *System) planOne(ctx context.Context, b *Bootstrap, cfg *InstllrConf, spec *AppSpec, rec *Record, releases map[string]*Release, owned ownership, adopt bool) (*preparedApp, error) {
 	t := &target{spec: *spec}
 	rel := releases[spec.Source.String()]
 	if rel == nil {
@@ -172,6 +168,18 @@ func (s *System) planOne(ctx context.Context, b *Bootstrap, cfg *InstllrConf, sp
 				return nil, fmt.Errorf("certificate for %s is not provisioned: %w", spec.Host, err)
 			}
 		}
+	}
+	// Before looking at the host: a record keeps its claim on missing files.
+	var units []string
+	for _, u := range t.units {
+		units = append(units, u.name)
+	}
+	keys, err := s.resources(spec.Name, units, spec.Host)
+	if err != nil {
+		return nil, err
+	}
+	if err := owned.conflict(spec.ID, keys); err != nil {
+		return nil, err
 	}
 	o, err := s.observe(ctx, t, rec, adopt)
 	if err != nil {

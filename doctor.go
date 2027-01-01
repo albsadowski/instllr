@@ -65,6 +65,9 @@ func (s *System) doctor(ctx context.Context, config string) error {
 	check("GitHub API access", "", s.checkGitHub(ctx))
 
 	records, err := s.loadRecords()
+	if err == nil {
+		_, err = s.ownership(records)
+	}
 	check("state records", "", err)
 	for _, id := range sortedKeys(records) {
 		r := records[id]

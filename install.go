@@ -52,17 +52,24 @@ func (s *System) lockImperative(ctx context.Context) (func(), error) {
 	return unlock, nil
 }
 
-func (s *System) managedRecord(service string) (*Record, error) {
+// refuseManaged rejects a command that would touch anything of a managed app.
+func (s *System) refuseManaged(service string, units []string, host string) error {
 	records, err := s.loadRecords()
 	if err != nil {
-		return nil, err
+		return err
 	}
-	for _, r := range records {
-		if r.Service == service {
-			return r, nil
-		}
+	owned, err := s.ownership(records)
+	if err != nil {
+		return err
 	}
-	return nil, nil
+	keys, err := s.resources(service, units, host)
+	if err != nil {
+		return err
+	}
+	if err := owned.conflict("", keys); err != nil {
+		return fmt.Errorf("%w; change the infra repository instead", err)
+	}
+	return nil
 }
 
 // install is the imperative command. It prepares the new release completely
@@ -83,14 +90,8 @@ func (s *System) install(ctx context.Context, o installOptions) error {
 	if err := validateEnv(o.env); err != nil {
 		return err
 	}
-	refuseManaged := func() error {
-		r, err := s.managedRecord(o.name)
-		if err == nil && r != nil {
-			err = fmt.Errorf("%s is managed by instllr sync; change the infra repository instead", o.name)
-		}
-		return err
-	}
-	if err := refuseManaged(); err != nil {
+	units := []string{o.name}
+	if err := s.refuseManaged(o.name, units, o.host); err != nil {
 		return err
 	}
 	cfg, err := s.loadInstllrConfig()
@@ -126,9 +127,6 @@ func (s *System) install(ctx context.Context, o installOptions) error {
 	if err := checkInstalled(); err != nil { // another run may have finished
 		return err
 	}
-	if err := refuseManaged(); err != nil {
-		return err
-	}
 
 	tmp, err := os.MkdirTemp(o.tmpDir, "instllr-")
 	if err != nil {
@@ -152,6 +150,13 @@ func (s *System) install(ctx context.Context, o installOptions) error {
 			release.Tag, strings.Join(ids, ", "))
 	}
 	if err := conf.checkEnv(o.env); err != nil {
+		return err
+	}
+	// The lock is held and the workers are known: nothing was changed so far.
+	for _, w := range conf.Workers {
+		units = append(units, workerName(&w, o.name))
+	}
+	if err := s.refuseManaged(o.name, units, o.host); err != nil {
 		return err
 	}
 	path := searchPath(s.Getenv("NODE_PATH"))
@@ -272,9 +277,9 @@ func (s *System) buildLegacy(act *activation, o installOptions, conf *Conf, deps
 		if !exists(s.Paths.certs(o.host)) {
 			s.printf("warning: certs directory '%s' does not exist\n", s.Paths.certs(o.host))
 		}
-		path := s.Paths.nginx(o.host)
-		if resolved, err := filepath.EvalSymlinks(path); err == nil {
-			path = resolved // sites-enabled may link to sites-available
+		path, err := s.nginxTarget(o.host)
+		if err != nil {
+			return err
 		}
 		act.Files = append(act.Files, fileOp{Path: path, Data: config, Mode: 0644})
 		act.Nginx = true
@@ -311,6 +316,37 @@ func (s *System) pruneLegacy(o installOptions, tag, home, current, previous stri
 	}
 }
 
+// uninstallTarget returns the record of a managed app, or nil for a service that
+// has nothing to do with one. Only the main service name selects an app.
+func (s *System) uninstallTarget(name, host string) (*Record, error) {
+	records, err := s.loadRecords()
+	if err != nil {
+		return nil, err
+	}
+	owned, err := s.ownership(records)
+	if err != nil {
+		return nil, err
+	}
+	if c, ok := owned["user "+name]; ok {
+		r := records[c.App]
+		if host != "" && host != r.Host {
+			return nil, fmt.Errorf("service %s belongs to app %s, whose host is %q, not %q; use only --name %s", name, c.App, r.Host, host, name)
+		}
+		return r, nil
+	}
+	// Uninstalling removes the entry in sites-enabled, never a link's target.
+	keys := []string{unitKey(name)}
+	if host != "" {
+		keys = append(keys, "nginx file "+canonicalDir(s.Paths.nginx(host)))
+	}
+	for _, key := range keys {
+		if c, ok := owned[key]; ok {
+			return nil, fmt.Errorf("%s is %s; it cannot be removed on its own, but instllr --name %s uninstall removes the whole app", key, c, c.Service)
+		}
+	}
+	return nil, nil
+}
+
 // uninstall removes a service installed by either workflow. Release files, the
 // user and its data stay in place.
 func (s *System) uninstall(ctx context.Context, name string, host string) error {
@@ -326,7 +362,7 @@ func (s *System) uninstall(ctx context.Context, name string, host string) error 
 		return err
 	}
 	defer unlock()
-	record, err := s.managedRecord(name)
+	record, err := s.uninstallTarget(name, host)
 	if err != nil {
 		return err
 	}
