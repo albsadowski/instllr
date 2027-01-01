@@ -118,9 +118,55 @@ func newAppWith(sys *System) *cli.App {
 	var ws bool
 	var tmpDirBase string
 
+	// The install flags sit before the command. They mean nothing to the
+	// declarative commands, so passing one there is a mistake worth reporting.
+	declarative := func(run func(*cli.Context) error) cli.ActionFunc {
+		return func(ctx *cli.Context) error {
+			for _, c := range ctx.Lineage()[1:] {
+				if c.Command == nil {
+					continue
+				}
+				if set := c.LocalFlagNames(); len(set) > 0 {
+					return fmt.Errorf("--%s does not apply to %s; set it in the infra repository", set[0], ctx.Command.Name)
+				}
+			}
+			if ctx.Args().Present() {
+				return fmt.Errorf("unexpected argument %q", ctx.Args().First())
+			}
+			return run(ctx)
+		}
+	}
+	configFlag := &cli.StringFlag{Name: "config", Usage: "bootstrap config `PATH`", Value: defaultConfigPath}
+
 	app := &cli.App{
 		Name:  "instllr",
 		Usage: "install a service",
+		Commands: []*cli.Command{
+			{
+				Name:  "doctor",
+				Usage: "check prerequisites and access without changing anything",
+				Flags: []cli.Flag{configFlag},
+				Action: declarative(func(ctx *cli.Context) error {
+					return sys.doctor(ctx.Context, ctx.String("config"))
+				}),
+			},
+			{
+				Name:  "plan",
+				Usage: "fetch the infra repository and show what sync would do",
+				Flags: []cli.Flag{configFlag, &cli.StringSliceFlag{Name: "adopt", Usage: "preview the adoption of a legacy `APP`"}},
+				Action: declarative(func(ctx *cli.Context) error {
+					return sys.sync(ctx.Context, syncOptions{config: ctx.String("config"), adopt: ctx.StringSlice("adopt"), dryRun: true})
+				}),
+			},
+			{
+				Name:  "sync",
+				Usage: "fetch the infra repository and apply this host's apps",
+				Flags: []cli.Flag{configFlag, &cli.StringSliceFlag{Name: "adopt", Usage: "take over `APP`, previously installed with the install command"}},
+				Action: declarative(func(ctx *cli.Context) error {
+					return sys.sync(ctx.Context, syncOptions{config: ctx.String("config"), adopt: ctx.StringSlice("adopt")})
+				}),
+			},
+		},
 		Flags: []cli.Flag{
 			&cli.StringSliceFlag{
 				Name:        "app-env",
