@@ -412,6 +412,8 @@ func TestFirstDeploymentRollback(t *testing.T) {
 	f.commit(map[string]string{"hosts/vps-01.yaml": "apps: [job]\n", "apps/job/deployment.yaml": "source: acme/job\nversion: latest\nname: job\n"})
 	before := f.snapshot()
 	f.failSync("is not staying up")
+	// The user was created before the release was staged and stays for the retry.
+	before[f.sys.receiptPath("job")] = f.snapshot()[f.sys.receiptPath("job")]
 	f.unchanged(before)
 	if f.host.unit("job").active != "inactive" {
 		t.Error("failed service is still running")

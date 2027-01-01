@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -16,34 +15,9 @@ func (s *System) inspectLegacy(spec *AppSpec, acc *Account) (*Record, error) {
 	fail := func(format string, args ...any) (*Record, error) {
 		return nil, fmt.Errorf("cannot adopt: "+format, args...)
 	}
-	marker, err := s.readTrusted(s.Paths.marker(spec.Name), false, 1024)
+	tag, dir, err := s.legacyRelease(spec.Name, &spec.Source, acc)
 	if err != nil {
-		return fail("version marker: %w", err)
-	}
-	tag := strings.TrimSpace(string(marker))
-	if err := validateTag(tag); err != nil {
-		return fail("version marker: %w", err)
-	}
-	if acc == nil {
-		return fail("user %s does not exist", spec.Name)
-	}
-	unit, err := s.readTrusted(s.Paths.unit(spec.Name), false, 4<<20)
-	if err != nil {
-		return fail("unit file: %w", err)
-	}
-	prefix := fmt.Sprintf("%s-%s-%s", spec.Source.Owner, spec.Source.Repo, tag)
-	dir := unitDirective(unit, "WorkingDirectory")
-	managed := strings.HasPrefix(dir, filepath.Join(s.Paths.releases(spec.Name), prefix)+"-")
-	legacy := dir == filepath.Join(s.Paths.home(spec.Name), prefix) || strings.HasPrefix(dir, filepath.Join(s.Paths.home(spec.Name), prefix)+"-")
-	if !managed && !legacy || filepath.Clean(dir) != dir {
-		return fail("the unit does not run %s/%s release %s", spec.Source.Owner, spec.Source.Repo, tag)
-	}
-	if unitDirective(unit, "User") != fmt.Sprint(acc.UID) {
-		return fail("the unit does not run as user %s", spec.Name)
-	}
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || s.fileOwner(info) != acc.UID {
-		return fail("release directory %s is missing or not owned by %s", dir, spec.Name)
+		return fail("%w", err)
 	}
 	r := &Record{Version: recordVersion, App: spec.ID, Service: spec.Name, Source: spec.Source.Owner + "/" + spec.Source.Repo,
 		Tag: tag, ReleaseDir: dir, Units: []RecordUnit{{Name: spec.Name}}}
@@ -59,9 +33,14 @@ func (s *System) inspectLegacy(spec *AppSpec, acc *Account) (*Record, error) {
 		if err != nil {
 			return fail("worker unit: %w", err)
 		}
-		if unitDirective(data, "WorkingDirectory") == dir && unitDirective(data, "User") == fmt.Sprint(acc.UID) {
-			r.Units = append(r.Units, RecordUnit{Name: strings.TrimSuffix(filepath.Base(f), ".service")})
+		if unitDirective(data, "WorkingDirectory") != dir {
+			continue // another service
 		}
+		worker := strings.TrimSuffix(filepath.Base(f), ".service")
+		if !runsAs(data, acc) {
+			return fail("worker unit %s does not run as user %s", worker, spec.Name)
+		}
+		r.Units = append(r.Units, RecordUnit{Name: worker})
 	}
 	if spec.Host != "" && exists(s.Paths.nginx(spec.Host)) {
 		conf, err := s.readTrusted(s.Paths.nginx(spec.Host), false, 4<<20)

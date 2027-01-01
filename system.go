@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"syscall"
 	"time"
 )
@@ -240,57 +238,6 @@ func syncDir(dir string) error {
 func exists(path string) bool {
 	_, err := os.Lstat(path)
 	return err == nil
-}
-
-// Account is the Unix identity an app, its workers and its install step share.
-type Account struct {
-	Name string
-	UID  int
-	GID  int
-	Home string
-}
-
-// lookupAccount returns nil without error when the account does not exist.
-func (s *System) lookupAccount(ctx context.Context, name string) (*Account, error) {
-	out, err := s.do(ctx, "getent", "passwd", name)
-	if exitCode(err) == 2 {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	f := strings.Split(strings.TrimSpace(string(out)), ":")
-	if len(f) != 7 || f[0] != name {
-		return nil, fmt.Errorf("unexpected passwd entry for %s", name)
-	}
-	uid, err1 := strconv.Atoi(f[2])
-	gid, err2 := strconv.Atoi(f[3])
-	if err := errors.Join(err1, err2); err != nil {
-		return nil, fmt.Errorf("unexpected passwd entry for %s", name)
-	}
-	if uid == 0 || gid == 0 {
-		return nil, fmt.Errorf("refusing to run service %s as root", name)
-	}
-	return &Account{Name: name, UID: uid, GID: gid, Home: f[5]}, nil
-}
-
-func (s *System) ensureAccount(ctx context.Context, name string) (*Account, error) {
-	acc, err := s.lookupAccount(ctx, name)
-	if err != nil {
-		return nil, err
-	}
-	if acc != nil {
-		s.printf("User '%s' already exists\n", name)
-		return acc, nil
-	}
-	if _, err := s.do(ctx, "useradd", "-mrU", name); err != nil {
-		return nil, fmt.Errorf("creating user %s: %w", name, err)
-	}
-	acc, err = s.lookupAccount(ctx, name)
-	if err == nil && acc == nil {
-		err = fmt.Errorf("user %s was not created", name)
-	}
-	return acc, err
 }
 
 func fileGroup(info fs.FileInfo) int {

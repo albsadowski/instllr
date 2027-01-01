@@ -55,9 +55,10 @@ const (
 
 // observed is what the host currently looks like for one app.
 type observed struct {
-	prev      *Record // nil for a first deployment
-	adopt     bool    // prev was reconstructed from a legacy installation
-	account   *Account
+	prev      *Record  // nil for a first deployment
+	adopt     bool     // prev was reconstructed from a legacy installation
+	account   *Account // nil if it has to be created
+	claim     bool     // the account is ours but not recorded yet
 	releaseOK bool
 	units     map[string]unitState
 	files     map[string][]byte // unit name -> contents; absent when missing

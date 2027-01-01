@@ -25,7 +25,7 @@ type fakeHost struct {
 	t        *testing.T
 	paths    Paths
 	units    map[string]*fakeUnit
-	users    map[string]bool
+	users    map[string]*fakeUser
 	nextPID  int
 	nonce    int
 	calls    []string          // mutating calls only
@@ -34,6 +34,20 @@ type fakeHost struct {
 	hostKey  string
 	version  string
 	realSops string
+}
+
+type fakeUser struct {
+	uid, gid             int
+	comment, home, shell string
+}
+
+// addUser creates an account that has nothing to do with instllr.
+func (h *fakeHost) addUser(name string) *fakeUser {
+	h.users[name] = &fakeUser{os.Getuid(), os.Getgid(), "A Person", h.paths.home(name), "/bin/bash"}
+	if err := os.MkdirAll(h.paths.home(name), 0755); err != nil {
+		h.t.Fatal(err)
+	}
+	return h.users[name]
 }
 
 type fakeUnit struct {
@@ -131,13 +145,24 @@ func (h *fakeHost) Run(ctx context.Context, c Cmd) ([]byte, error) {
 	switch c.Name {
 	case "getent":
 		mutating = false
-		if !h.users[c.Args[1]] {
+		u := h.users[c.Args[1]]
+		if u == nil {
 			return nil, &ExitError{Tool: "getent", Code: 2}
 		}
-		return fmt.Appendf(nil, "%s:x:%d:%d::%s:/bin/sh\n", c.Args[1], os.Getuid(), os.Getgid(), h.paths.home(c.Args[1])), nil
+		return fmt.Appendf(nil, "%s:x:%d:%d:%s:%s:%s\n", c.Args[1], u.uid, u.gid, u.comment, u.home, u.shell), nil
 	case "useradd":
-		h.users[c.Args[1]] = true
-		return nil, os.MkdirAll(h.paths.home(c.Args[1]), 0755)
+		u := h.addUser(c.Args[len(c.Args)-1])
+		for i, a := range c.Args {
+			switch a {
+			case "--comment":
+				u.comment = c.Args[i+1]
+			case "--home-dir":
+				u.home = c.Args[i+1]
+			case "--shell":
+				u.shell = c.Args[i+1]
+			}
+		}
+		return nil, nil
 	case "systemd-analyze":
 		mutating = false
 		return nil, nil
@@ -241,7 +266,7 @@ func newFixture(t *testing.T) *fixture {
 	root := t.TempDir()
 	f := &fixture{T: t, out: &bytes.Buffer{}, infra: filepath.Join(root, "infra-origin"), releases: map[string]*Release{}, assets: map[int][]byte{}}
 	paths := Paths{Root: filepath.Join(root, "host")}
-	f.host = &fakeHost{t: t, paths: paths, units: map[string]*fakeUnit{}, users: map[string]bool{}, fail: map[string]string{}, nextPID: 100, hostKey: "k1", version: "257"}
+	f.host = &fakeHost{t: t, paths: paths, units: map[string]*fakeUnit{}, users: map[string]*fakeUser{}, fail: map[string]string{}, nextPID: 100, hostKey: "k1", version: "257"}
 	f.host.units["nginx"] = &fakeUnit{active: "active", sub: "running", pid: 1}
 
 	srv := httptest.NewServer(http.HandlerFunc(f.github))

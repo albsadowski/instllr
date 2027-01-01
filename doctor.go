@@ -64,8 +64,13 @@ func (s *System) doctor(ctx context.Context, config string) error {
 	}
 	check("GitHub API access", "", s.checkGitHub(ctx))
 
-	_, err = s.loadRecords()
+	records, err := s.loadRecords()
 	check("state records", "", err)
+	for _, id := range sortedKeys(records) {
+		r := records[id]
+		_, _, err := s.checkAccount(ctx, r.Service, true, s.recordedIdentity(r))
+		check("service account of "+id, "", err)
+	}
 	if exists(s.pendingDir()) {
 		s.printf("warn  an interrupted sync is pending and will be rolled back by the next sync\n")
 	}

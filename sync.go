@@ -236,13 +236,28 @@ func (s *System) loadUnits(ctx context.Context, b *Bootstrap, t *target) error {
 func (s *System) observe(ctx context.Context, t *target, rec *Record, adopt bool) (*observed, error) {
 	o := &observed{prev: rec, units: map[string]unitState{}, files: map[string][]byte{}, rendered: map[string][]byte{}, creds: map[string]map[string]credStatus{}}
 	var err error
-	if o.account, err = s.lookupAccount(ctx, t.spec.Name); err != nil {
+	adopt = adopt && rec == nil
+	installed := adopt || rec != nil && rec.Service == t.spec.Name
+	var evidence func(*Account) error
+	switch {
+	case adopt:
+		evidence = func(acc *Account) error {
+			_, err := s.inspectLegacy(&t.spec, acc)
+			return err
+		}
+	case installed:
+		evidence = s.recordedIdentity(rec)
+	}
+	if o.account, o.claim, err = s.checkAccount(ctx, t.spec.Name, installed, evidence); err != nil {
+		if !installed && exists(s.Paths.unit(t.spec.Name)) {
+			err = fmt.Errorf("%w; if instllr installed this service, run sync --adopt %s", err, t.spec.ID)
+		}
 		return nil, err
 	}
 	if o.account != nil && o.account.Home != s.Paths.home(t.spec.Name) {
-		return nil, fmt.Errorf("user %s exists but is not a service account created by instllr", t.spec.Name)
+		return nil, fmt.Errorf("user %s does not have the home directory %s", t.spec.Name, s.Paths.home(t.spec.Name))
 	}
-	if adopt && rec == nil {
+	if adopt {
 		if o.prev, err = s.inspectLegacy(&t.spec, o.account); err != nil {
 			return nil, err
 		}
@@ -330,6 +345,9 @@ func (s *System) printPlan(apps []*preparedApp, snap *Snapshot, records map[stri
 		if p.nginx {
 			notes = append(notes, fmt.Sprintf("%s: validates and reloads nginx", p.app))
 		}
+		if a.observed.claim {
+			notes = append(notes, fmt.Sprintf("%s: records service account %s (uid %d, gid %d)", p.app, p.service, a.observed.account.UID, a.observed.account.GID))
+		}
 		if p.deferred {
 			notes = append(notes, fmt.Sprintf("%s: dependency versions, install step and unit validation are checked during sync", p.app))
 		}
@@ -356,6 +374,10 @@ func (s *System) applyHost(ctx context.Context, b *Bootstrap, cfg *InstllrConf, 
 	for _, a := range apps {
 		if a.plan.changed() || a.observed.adopt {
 			pending = append(pending, a)
+		} else if a.observed.claim {
+			if err := s.claimAccount(a.observed.account); err != nil {
+				return fmt.Errorf("app %s: %w", a.plan.app, err)
+			}
 		}
 	}
 	defer func() {
@@ -392,13 +414,20 @@ func (s *System) applyHost(ctx context.Context, b *Bootstrap, cfg *InstllrConf, 
 func (s *System) prepare(ctx context.Context, b *Bootstrap, cfg *InstllrConf, commit string, a *preparedApp) error {
 	t, o, p := a.target, a.observed, a.plan
 	acc := o.account
+	if acc != nil {
+		if err := s.confirmAccount(ctx, acc); err != nil {
+			return err
+		}
+	}
 	if p.newRelease {
 		file, err := s.assetFile(ctx, cfg, &t.spec.Source, t.asset, t.info)
 		if err != nil {
 			return err
 		}
-		if acc, err = s.ensureAccount(ctx, t.spec.Name); err != nil {
-			return err
+		if acc == nil {
+			if acc, err = s.createAccount(ctx, t.spec.Name); err != nil {
+				return err
+			}
 		}
 		parent := s.Paths.releases(t.spec.Name)
 		if err := os.MkdirAll(parent, 0755); err != nil {
@@ -477,6 +506,13 @@ func (s *System) prepare(ctx context.Context, b *Bootstrap, cfg *InstllrConf, co
 	act.State = []fileOp{
 		{Path: s.recordPath(p.app), Data: append(data, '\n'), Mode: 0600},
 		{Path: s.Paths.marker(t.spec.Name), Data: []byte(t.tag), Mode: 0644},
+	}
+	if o.claim {
+		op, err := s.claimOp(acc)
+		if err != nil {
+			return err
+		}
+		act.State = append(act.State, op)
 	}
 	a.act = act
 	return nil

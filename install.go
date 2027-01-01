@@ -163,9 +163,14 @@ func (s *System) install(ctx context.Context, o installOptions) error {
 		s.printf("warn: command path not resolved %s\n", conf.Run[0])
 	}
 
-	acc, err := s.ensureAccount(ctx, o.name)
+	acc, claim, err := s.checkAccount(ctx, o.name, exists(s.Paths.unit(o.name)), s.legacyIdentity(o.name))
 	if err != nil {
 		return err
+	}
+	if acc == nil {
+		if acc, err = s.createAccount(ctx, o.name); err != nil {
+			return err
+		}
 	}
 	act := &activation{App: o.name, Reload: true}
 	dir, previous, err := s.stageLegacy(ctx, stageRequest{
@@ -179,12 +184,44 @@ func (s *System) install(ctx context.Context, o installOptions) error {
 	if err := s.buildLegacy(act, o, conf, deps, acc, release.Tag); err != nil {
 		return errors.Join(err, os.RemoveAll(dir))
 	}
+	if claim {
+		op, err := s.claimOp(acc)
+		if err != nil {
+			return errors.Join(err, os.RemoveAll(dir))
+		}
+		act.State = append(act.State, op)
+	}
 	if err := s.activate(ctx, act, false); err != nil {
 		return err
 	}
 	s.pruneLegacy(o, release.Tag, acc.Home, dir, previous)
 	s.printf("\n%s has been installed successfully!\n", o.name)
 	return nil
+}
+
+// legacyIdentity is the evidence for services installed by the imperative CLI
+// before identities were recorded.
+func (s *System) legacyIdentity(name string) func(*Account) error {
+	return func(acc *Account) error {
+		_, _, err := s.legacyRelease(name, nil, acc)
+		return err
+	}
+}
+
+// keepIdentity records the service account before uninstall removes the files
+// that prove it is ours, so that the service can be installed again later.
+func (s *System) keepIdentity(ctx context.Context, name string, record *Record) {
+	evidence := s.legacyIdentity(name)
+	if record != nil {
+		evidence = s.recordedIdentity(record)
+	}
+	acc, claim, err := s.checkAccount(ctx, name, false, evidence)
+	if err == nil && claim {
+		err = s.claimAccount(acc)
+	}
+	if err != nil {
+		s.printf("warning: installing %s again will need attention: %v\n", name, err)
+	}
 }
 
 // stageLegacy unpacks into the historical directory name unless the running
@@ -294,6 +331,7 @@ func (s *System) uninstall(ctx context.Context, name string, host string) error 
 		return err
 	}
 	s.printf("Uninstalling %s\n", name)
+	s.keepIdentity(ctx, name, record)
 
 	units := []string{name}
 	files := []string{s.Paths.marker(name)}
