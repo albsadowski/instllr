@@ -597,3 +597,36 @@ func TestLeftoversOfKilledRunsAreRemoved(t *testing.T) {
 		t.Error("temporary directory was kept")
 	}
 }
+
+// After a reboot in mid-activation every unit runs from half-written files.
+func TestRecoveryAfterReboot(t *testing.T) {
+	t.Parallel()
+	for _, rebooted := range []bool{false, true} {
+		f := deployed(t)
+		v := apiSecrets()
+		v["DATABASE_PASSWORD"], v["MAIL_TOKEN"] = "new", "new"
+		f.commit(map[string]string{"apps/api/secrets.enc.yaml": secrets("host", "t2", v)})
+		f.sys.hook = func(step string) error {
+			if step == "restart:api.example.com" {
+				return errInterrupted
+			}
+			return nil
+		}
+		f.failSync("interrupted")
+		f.sys.hook = nil
+		if rebooted {
+			f.write(f.sys.Paths.at("proc/sys/kernel/random/boot_id"), "another", 0644)
+			for _, u := range []string{"api.example.com", "mail-api.example.com"} {
+				f.must(f.host.start(u))
+			}
+		}
+		pid := f.pid("mail-api.example.com")
+		f.must(f.sys.recover(t.Context()))
+		if got := f.host.unit("mail-api.example.com").creds["MAIL_TOKEN"]; got != canary {
+			t.Errorf("rebooted=%v: worker runs with %q after recovery", rebooted, got)
+		}
+		if restarted := f.pid("mail-api.example.com") != pid; restarted != rebooted {
+			t.Errorf("rebooted=%v: untouched worker restarted=%v", rebooted, restarted)
+		}
+	}
+}

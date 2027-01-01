@@ -66,6 +66,7 @@ type journal struct {
 	Nginx       bool
 	NginxActive bool
 	ReleaseDir  string `json:",omitempty"`
+	BootID      string
 
 	dir string // empty: memory only
 }
@@ -158,7 +159,7 @@ func (s *System) verifyStable(ctx context.Context, units []string) error {
 
 // snapshot records the previous generation in memory.
 func (s *System) snapshot(ctx context.Context, a *activation) (*journal, error) {
-	j := &journal{Version: journalVersion, App: a.App, Reload: a.Reload, ReleaseDir: a.ReleaseDir}
+	j := &journal{Version: journalVersion, App: a.App, Reload: a.Reload, ReleaseDir: a.ReleaseDir, BootID: s.bootID()}
 	for _, op := range slices.Concat(a.Files, a.State) {
 		f := savedFile{Path: op.Path, Sealed: op.Seal}
 		info, err := os.Lstat(op.Path)
@@ -484,6 +485,11 @@ func (s *System) restoreFile(ctx context.Context, j *journal, f *savedFile) erro
 	return os.Lchown(f.Path, f.UID, f.GID)
 }
 
+func (s *System) bootID() string {
+	id, _ := os.ReadFile(s.Paths.at("proc/sys/kernel/random/boot_id"))
+	return strings.TrimSpace(string(id))
+}
+
 // pendingJournal returns the record of an interrupted activation, if any.
 func (s *System) pendingJournal() (*journal, error) {
 	dir := s.pendingDir()
@@ -519,6 +525,14 @@ func (s *System) recover(ctx context.Context) error {
 		return nil
 	}
 	s.printf("Recovering interrupted activation of %s\n", j.App)
+	if j.BootID != s.bootID() {
+		// The host restarted in between, so systemd and nginx have loaded the
+		// half-written generation whether or not sync got to them.
+		for i := range j.Units {
+			j.Units[i].Touched = true
+		}
+		j.Nginx = true
+	}
 	if err := s.rollback(ctx, j); err != nil {
 		return fmt.Errorf("recovering %s from an interrupted run: %w", j.App, err)
 	}
