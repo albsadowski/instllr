@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,16 +170,119 @@ func TestAdoption(t *testing.T) {
 	}
 }
 
-func TestSameTagAdoptionKeepsCode(t *testing.T) {
+// The old tree was writable by the app, so its contents prove nothing. Adoption
+// must run what the release asset contains, even at the same tag.
+func TestSameTagAdoptionRestagesCode(t *testing.T) {
 	t.Parallel()
+	const mail = "mail-" + service
 	f := newFixture(t)
-	f.release("acme/api", "v1.0.0", legacyManifest)
-	f.must(f.install())
+	r := f.release("acme/api", "v1.0.0", legacyManifest, tarEntry{name: "main", body: "released"}, tarEntry{name: "mail", body: "released"})
+	f.write(f.sys.Paths.at("env"), "OLD_SECRET="+canary+"\n", 0600)
+	f.must(f.install("--app-env-file", f.sys.Paths.at("env")))
+	old := f.sys.Paths.home(service) + "/acme-api-v1.0.0"
+	f.write(old+"/main", "modified on the host", 0755)
 	f.infraFor("v1.0.0")
+
+	before := f.snapshot()
+	f.must(f.plan("api"))
+	f.unchanged(before)
+	for _, want := range []string{"reinstalls v1.0.0 from its release asset", "restarts " + service + ", " + mail} {
+		if !strings.Contains(f.out.String(), want) {
+			t.Errorf("plan does not show %q:\n%s", want, f.out)
+		}
+	}
+
+	f.sys.Run = &failOnce{Runner: f.host, prefix: "systemctl restart " + mail}
+	f.failSync("previous version restored", "api")
+	f.sys.Run = f.host
+	after := f.snapshot()
+	for p := range before {
+		if strip(before[p]) != strip(after[p]) {
+			t.Errorf("%s was not restored", p)
+		}
+	}
+	if len(after) != len(before) {
+		t.Errorf("%d files before, %d after the rollback", len(before), len(after))
+	}
+	for _, u := range []string{service, mail} {
+		if s := f.host.unit(u); s.active != "active" || !s.enabled || !strings.Contains(strings.Join(s.env, " "), canary) {
+			t.Errorf("legacy service %s was not restored: %s", u, s.active)
+		}
+	}
+
 	f.mustSync("api")
-	r := readRecord(f, "api")
-	if r.ReleaseDir != f.sys.Paths.home("api.example.com")+"/acme-api-v1.0.0" || r.Asset.SHA256 == "" || len(r.Units) != 2 {
-		t.Errorf("record = %+v", r)
+	rec := readRecord(f, "api")
+	if filepath.Dir(rec.ReleaseDir) != f.sys.Paths.releases(service) || len(rec.Units) != 2 {
+		t.Errorf("record = %+v", rec)
+	}
+	if want := fmt.Sprintf("%x", sha256.Sum256(f.assets[r.Assets[0].Id])); rec.Asset.SHA256 != want {
+		t.Errorf("recorded digest %s, want %s", rec.Asset.SHA256, want)
+	}
+	for unit, file := range map[string]string{service: "main", mail: "mail"} {
+		data, _ := os.ReadFile(f.sys.Paths.unit(unit))
+		if unitDirective(data, "WorkingDirectory") != rec.ReleaseDir || unitDirective(data, "ExecStart") != rec.ReleaseDir+"/"+file {
+			t.Errorf("unit %s does not run the new directory:\n%s", unit, data)
+		}
+		if code, _ := os.ReadFile(rec.ReleaseDir + "/" + file); string(code) != "released" {
+			t.Errorf("%s runs %q", unit, code)
+		}
+	}
+	if code, _ := os.ReadFile(old + "/main"); string(code) != "modified on the host" {
+		t.Error("the old tree was not preserved")
+	}
+	before = f.snapshot()
+	main, worker := f.pid(service), f.pid(mail)
+	f.mustSync()
+	f.mustSync("api") // the flag means nothing once the app is managed
+	f.unchanged(before)
+	if f.pid(service) != main || f.pid(mail) != worker || len(f.host.calls) > 0 {
+		t.Errorf("repeated sync ran %q", f.host.calls)
+	}
+}
+
+// The previous version recorded app-owned directories as if they had been
+// unpacked from the asset. They are replaced once.
+func TestRecordedLegacyDirectoryIsRestaged(t *testing.T) {
+	t.Parallel()
+	f := deployed(t)
+	rec := readRecord(f, "api")
+	old := f.sys.Paths.home(service) + "/acme-api-v1.0.0"
+	f.must(os.Rename(rec.ReleaseDir, old))
+	for _, path := range []string{f.sys.recordPath("api"), f.sys.Paths.unit(service), f.sys.Paths.unit("mail-" + service)} {
+		data, _ := os.ReadFile(path)
+		info, _ := os.Stat(path)
+		f.write(path, strings.ReplaceAll(string(data), rec.ReleaseDir, old), info.Mode())
+	}
+	f.forget()
+	f.must(f.plan())
+	if !strings.Contains(f.out.String(), "running code predates its adoption") {
+		t.Errorf("plan:\n%s", f.out)
+	}
+	f.mustSync()
+	if dir := readRecord(f, "api").ReleaseDir; filepath.Dir(dir) != f.sys.Paths.releases(service) || !exists(old) {
+		t.Errorf("release directory %s", dir)
+	}
+	f.mustSync()
+	if len(f.host.calls) > 0 {
+		t.Errorf("not converged: %q", f.host.calls)
+	}
+}
+
+// An app whose record was lost runs from a managed directory. It is restaged
+// too, and the directory it ran from stays until the next upgrade.
+func TestAdoptionAfterLostRecord(t *testing.T) {
+	t.Parallel()
+	f := deployed(t)
+	old := readRecord(f, "api").ReleaseDir
+	f.must(os.Remove(f.sys.recordPath("api")))
+	f.mustSync("api")
+	if dir := readRecord(f, "api").ReleaseDir; dir == old || !exists(old) {
+		t.Errorf("runs %s, previous directory exists: %v", dir, exists(old))
+	}
+	f.release("acme/api", "v1.1.0", apiManifest)
+	f.mustSync()
+	if exists(old) {
+		t.Error("old release was never pruned")
 	}
 }
 

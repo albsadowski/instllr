@@ -274,6 +274,9 @@ func (s *System) observe(ctx context.Context, t *target, rec *Record, adopt bool
 	if o.prev != nil {
 		info, err := os.Lstat(o.prev.ReleaseDir)
 		o.releaseOK = err == nil && info.IsDir() && o.account != nil && o.prev.Service == t.spec.Name
+		// An earlier version kept the app-owned directory of an adopted app but
+		// recorded the digest of an asset it had not unpacked.
+		o.unverified = filepath.Dir(o.prev.ReleaseDir) != s.Paths.releases(o.prev.Service)
 	}
 
 	names := []string{}
@@ -407,7 +410,9 @@ func (s *System) applyHost(ctx context.Context, b *Bootstrap, cfg *InstllrConf, 
 		if err := s.activate(ctx, a.act, true); err != nil {
 			return fmt.Errorf("app %s: %w", a.plan.app, err)
 		}
-		s.pruneReleases(a.plan.service, a.dir)
+		if !a.observed.adopt { // what was adopted stays for a manual rollback
+			s.pruneReleases(a.plan.service, a.dir)
+		}
 		s.printf("%s %s is active (process status only, not application readiness)\n", a.plan.app, a.plan.tag)
 	}
 	if len(pending) == 0 {

@@ -55,17 +55,18 @@ const (
 
 // observed is what the host currently looks like for one app.
 type observed struct {
-	prev      *Record  // nil for a first deployment
-	adopt     bool     // prev was reconstructed from a legacy installation
-	account   *Account // nil if it has to be created
-	claim     bool     // the account is ours but not recorded yet
-	releaseOK bool
-	units     map[string]unitState
-	files     map[string][]byte // unit name -> contents; absent when missing
-	rendered  map[string][]byte // unit name -> desired contents on the installed release
-	creds     map[string]map[string]credStatus
-	nginx     []byte
-	nginxFile bool
+	prev       *Record  // nil for a first deployment
+	adopt      bool     // prev was reconstructed from a legacy installation
+	account    *Account // nil if it has to be created
+	claim      bool     // the account is ours but not recorded yet
+	releaseOK  bool     // the recorded release directory can stay in use
+	unverified bool     // the running code never came from a verified asset
+	units      map[string]unitState
+	files      map[string][]byte // unit name -> contents; absent when missing
+	rendered   map[string][]byte // unit name -> desired contents on the installed release
+	creds      map[string]map[string]credStatus
+	nginx      []byte
+	nginxFile  bool
 }
 
 // appPlan is the minimal set of changes for one app.
@@ -160,12 +161,18 @@ func planApp(t *target, o *observed) (*appPlan, error) {
 		p.because("release %s -> %s", prev.Tag, t.tag)
 	case renamed:
 		p.newRelease = true
+	case o.adopt:
+		p.newRelease = true
+		p.because("adopting legacy installation: reinstalls %s from its release asset", t.tag)
+	case o.unverified:
+		p.newRelease = true
+		p.because("running code predates its adoption: reinstalls %s from its release asset", t.tag)
 	case !o.releaseOK:
 		p.newRelease = true
 		p.because("installed release files are missing")
 	}
 	p.deferred = p.newRelease
-	if o.adopt {
+	if o.adopt && prev.Tag != t.tag {
 		p.because("adopting legacy installation")
 	}
 
