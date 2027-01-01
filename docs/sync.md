@@ -166,6 +166,59 @@ starts, so reboots need neither GitHub nor SOPS nor the age key.
   is deployment authority on the host.
 * Root on the host can read all of that host's secrets.
 
+## Service accounts
+
+Each app runs as a user named after its service, with the home `/home/<service>` and
+`/usr/sbin/nologin` as its shell. Accounts that already exist keep their shell.
+
+Releases run code as that user, so a matching name or home directory is not enough.
+`/var/lib/instllr/accounts/<service>.json` records the uid, primary gid and home of each
+account that belongs to instllr. `plan`, `sync` and `install` compare it with the system on
+every run, also when there is nothing else to do, and refuse if anything differs. `plan`
+never creates an account or a record.
+
+Without a record, an existing account is accepted only if files that root owns prove it:
+
+* For a managed app, its installed units must carry the current numeric uid and gid.
+* For an imperative installation, the version marker, the unit, its user and group, and
+  the owner of the release directory must agree. `sync` also needs `--adopt`.
+
+The identity is then recorded. Running services are not touched.
+
+If a run dies while it creates a user, the next one continues: the record is written
+first and holds a random token, which is also the comment of the new user. If the token
+does not match or the home is incomplete, the run stops with `creation of user ... was
+interrupted`.
+
+### Recovering by hand
+
+Look at `getent passwd NAME`, the files the user owns and its processes first.
+
+* The user is somebody else's: give the app another `name`.
+* The user is left over from an interrupted creation and owns nothing of value:
+  `userdel -r NAME`, then run sync again.
+* A managed user was changed or deleted: restore it with the recorded uid, gid and home.
+* You are certain that the user belongs to this service, for example because an older
+  version created it and then failed or was uninstalled. Claim it:
+
+  ```sh
+  name=api.example.com
+  install -d -m 700 /var/lib/instllr/accounts
+  (umask 077; printf '{"version":1,"name":"%s","uid":%d,"gid":%d,"home":"%s"}\n' "$name" \
+    "$(id -u "$name")" "$(id -g "$name")" "$(getent passwd "$name" | cut -d: -f6)" \
+    >"/var/lib/instllr/accounts/$name.json")
+  ```
+
+  From then on releases of the app run with everything that this user may do.
+
+## Who owns what
+
+The state records name the units, workers, user and nginx file of every managed app. They
+keep that claim when a file is missing, and when the app is no longer assigned to the host.
+`sync` refuses an app that needs something another app owns. `install` refuses to touch
+anything managed, including through a link in `sites-enabled` or with a worker that the new
+release generates. Each message names the app in question.
+
 ## What a run does
 
 1. Takes the host lock and rolls back an interrupted previous run.
@@ -181,8 +234,15 @@ starts, so reboots need neither GitHub nor SOPS nor the age key.
 6. Records success, then deletes superseded releases.
 
 If step 4 or 5 fails, the previous files, credentials and services of that app are
-restored and the run stops with an error. Apps activated earlier in the run stay. If
-restoring fails as well, the message contains `ROLLBACK INCOMPLETE`, and the next
+restored and the run stops with an error. Apps activated earlier in the run stay.
+
+* A service keeps its process only if systemd's invocation ID proves that it is the one
+  from before. If anything else restarted it while the new files were in place, it is
+  restarted with the old ones. Services that were stopped before are stopped again.
+* nginx is only involved if its configuration was going to change. It is reloaded with the
+  old one, or stopped if this activation had started it. After a reboot it is never stopped.
+
+If restoring fails as well, the message contains `ROLLBACK INCOMPLETE`, and the next
 sync tries again before doing anything else. A rollback cannot undo database
 migrations, revoked keys or other external effects of an install step.
 
@@ -203,10 +263,30 @@ To keep a service stopped, remove the app from the host list first.
 
 1. Remove it from `hosts/<host_id>.yaml` and push. Sync now reports it as unmanaged.
 2. On the host: `instllr --name <service> uninstall`. For a managed app this removes
-   its units, workers, credentials, nginx configuration and state record.
-3. Delete by hand, after a backup if needed: `/opt/instllr/releases/<service>`, the
-   user and its home, logs and certificates.
+   its units, workers, credentials, nginx configuration and state record, as recorded.
+   `--host` is not needed and must match if given. A worker cannot be uninstalled on its
+   own: remove it from the release instead.
+3. Delete by hand, after a backup if needed: `/opt/instllr/releases/<service>`, logs and
+   certificates, and the user with its home (`userdel -r <service>`) together with
+   `/var/lib/instllr/accounts/<service>.json`. If you keep the user, keep that file too;
+   then the app can be deployed again.
 4. Revoke the app's secrets at their issuers.
+
+## Upgrading instllr
+
+Replace the binary while no sync runs. State records and journals keep their format, so
+this version reads what the previous one wrote, and the previous one can be put back.
+
+The first sync after upgrading from a version without account records
+
+* recovers an interrupted activation of the old version. Where its journal does not say
+  enough, services are restarted to be sure. nginx is left alone if it was not involved;
+* records the account of each app. This restarts nothing;
+* reinstalls apps that were adopted at the tag they already had, once, which restarts
+  them. Their code had been kept in `/home` and never compared with the release.
+  `instllr plan` lists them as `running code predates its adoption`.
+
+If sync refuses an account, see [Service accounts](#service-accounts).
 
 ## Troubleshooting
 
@@ -215,6 +295,9 @@ To keep a service stopped, remove the app from the host list first.
 | `host encryption key ... does not exist` | `systemd-creds setup` |
 | `age identity cannot decrypt the file` | add the host's recipient to `.sops.yaml`, run `sops updatekeys`, push |
 | `installed credential X is unreadable` | the host key changed or the file is damaged; remove the named file and sync again |
+| `nothing shows that instllr created it`, `was recorded as`, `cannot confirm that user` | see [Service accounts](#service-accounts) |
+| `... is the worker of app X`, or another role | change or decommission app X, or choose another name or host |
+| `state records contradict each other` | two files in `/var/lib/instllr/apps` claim the same thing; restore the right one from backup |
 | `state record ... is damaged` | restore it from backup, or move it away and use `sync --adopt APP` |
 | `fetching ...: git failed` | check the deploy key and `known_hosts`; if the cache is corrupt, remove `/var/lib/instllr/git` |
 | `interrupted run cannot be recovered automatically` | inspect `/var/lib/instllr/pending`; restore the listed files by hand before removing it |

@@ -37,6 +37,7 @@ without changes does nothing. Failed activations restore the previous version.
 * [Reference and trust boundaries](docs/sync.md)
 * [Migration from `install`, with rollback](docs/migration.md)
 * [End-to-end test transcript](docs/test-transcript.md)
+* [Follow-up: GitHub API use and outages](docs/follow-up-github-api.md)
 
 ## How does `install` work?
 
@@ -52,7 +53,8 @@ instllr --host <my-host.domain.com> \
         install <owner>/<repo>:<tag>
 ```
 4. `instllr` fetches the GitHub release asset and:
-* creates a user and a group `<my-host.domain.com>`,
+* creates a user and a group `<my-host.domain.com>` without a login shell. An existing
+  user is only accepted if it belongs to [this service](docs/sync.md#service-accounts),
 * untars the asset into `/home/<my-host.domain.com>/...`,
 * creates systemd service file `/etc/systemd/system/<my-host.domain.com>.service`,
 * creates nginx virtual host config file `/etc/nginx/sites-enabled/<my-host.domain.com>.conf`,

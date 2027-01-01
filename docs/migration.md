@@ -43,9 +43,20 @@ crontab -e                  # disable this app's old entry now
 instllr sync --adopt api
 ```
 
-`--adopt` is needed once. It checks the version marker, unit, release directory, file
-ownership, source and nginx configuration, and refuses if any of them does not match.
-Nothing is overwritten in that case.
+`--adopt` is needed once. It checks the version marker, units, release directory, file
+ownership, source, nginx configuration and the service user with its group, and refuses if
+any of them does not match. Nothing is overwritten in that case.
+
+Adoption always reinstalls the release, **even if the tag stays the same**. The old
+directory in `/home` belongs to the app's user, so nothing proves that it still is what was
+released. Sync unpacks the verified asset below `/opt/instllr/releases/<service>/`, runs the
+release's version checks and install step there as the service user, and then restarts the
+main unit and all workers from the new directory. `plan` shows this without running anything.
+
+* The install step runs again. If it migrates a database or changes anything outside its
+  directory, make sure that this is harmless, or adopt together with a new version.
+* Local changes and data inside the old release directory are not copied. Move data to the
+  user's home or another place before.
 
 If activation fails, the legacy unit is restored automatically. Until the cutover is
 committed, its previous contents are kept encrypted with the host key, never in plain text.
@@ -65,7 +76,7 @@ systemctl enable --now api.example.com        # and each worker
 nginx -t && systemctl reload nginx
 ```
 
-The old release directory below `/home` is still there: sync never deletes it. If an
+The old release directory below `/home` is still there and unmodified: sync never deletes it. If an
 interrupted run is pending, `uninstall` refuses; run `instllr sync` first. This does not undo
 database migrations or other external effects.
 
@@ -73,6 +84,13 @@ database migrations or other external effects.
 
 * `systemctl status` of the main unit and every worker, and a request through nginx.
 * `systemctl cat` shows `LoadCredentialEncrypted=` and no secret in `Environment=`.
+* Every unit runs from the new directory, and none from `/home`:
+
+  ```sh
+  systemctl show -p Id,ActiveState,WorkingDirectory 'api.example.com.service' '*-api.example.com.service'
+  ```
+
+* A second `instllr sync` reports `No changes`.
 * Change one secret, sync, and check that only its consumers restarted.
 * Reboot and check that the services start.
 
@@ -82,8 +100,12 @@ Then enable the timer and, if you like, change the version to `latest`.
 
 Rotate every secret that used to be in a unit file at its issuer, sync the new values,
 check them, then revoke the old ones. Delete the old env file, cron entry,
-`/root/instllr-backup`, and the old release directory below `/home`. Old values may also
-survive in system backups; handle those under your retention policy.
+and `/root/instllr-backup`. Old values may also survive in system backups; handle those under
+your retention policy.
+
+Delete the old release directory, `/home/<service>/<owner>-<repo>-<tag>`, only after checking
+`WorkingDirectory` of **every** active unit as in step 5. Keep the home itself. Without the old
+directory the manual rollback above no longer works.
 
 ## 7. Next apps and hosts
 
