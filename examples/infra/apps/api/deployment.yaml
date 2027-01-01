@@ -1,0 +1,9 @@
+source: albsadowski/my-api
+version: latest
+host: api.example.com
+port: 8080
+server_names: [api.example.com, public.example.com]
+ws: true
+env:
+  NODE_ENV: production
+  LOG_LEVEL: info

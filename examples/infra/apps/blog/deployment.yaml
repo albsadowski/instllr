@@ -1,0 +1,5 @@
+# No secrets.enc.yaml: this release declares no secrets.
+source: albsadowski/my-blog
+version: v1.4.2
+host: blog.example.com
+port: 8081

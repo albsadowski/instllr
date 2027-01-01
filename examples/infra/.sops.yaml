@@ -1,0 +1,10 @@
+# Placeholders: replace every recipient with a real `age-keygen -y` public key.
+# Each app lists the operator, the hosts that run it and an offline recovery
+# identity. Assigning an app to a host in hosts/ grants no decryption access;
+# that takes a recipient here plus `sops updatekeys`.
+creation_rules:
+  - path_regex: apps/api/secrets\.enc\.yaml$
+    age: >-
+      age1-operator-public-key-placeholder,
+      age1-vps-01-public-key-placeholder,
+      age1-offline-recovery-public-key-placeholder

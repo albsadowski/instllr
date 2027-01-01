@@ -1,0 +1,5 @@
+# Decrypted material never belongs in this repository.
+*.keys
+*.dec.yaml
+secrets.yaml
+credentials/
