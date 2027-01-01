@@ -141,6 +141,9 @@ func newAppWith(sys *System) *cli.App {
 	app := &cli.App{
 		Name:  "instllr",
 		Usage: "install a service",
+		UsageText: "instllr [global options] install OWNER/REPO[:TAG]\n" +
+			"instllr [global options] uninstall\n" +
+			"instllr doctor|plan|sync [command options]",
 		Commands: []*cli.Command{
 			{
 				Name:  "doctor",
