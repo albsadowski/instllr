@@ -68,17 +68,21 @@ func (u savedUnit) unchanged(now unitState) bool {
 
 // journal is what it takes to restore the previous generation of one app.
 type journal struct {
-	Version     int
-	App         string
-	Files       []savedFile
-	Units       []savedUnit
-	Reload      bool
-	Nginx       bool
-	NginxActive bool
-	ReleaseDir  string `json:",omitempty"`
-	BootID      string
+	Version    int
+	App        string
+	Files      []savedFile
+	Units      []savedUnit
+	Reload     bool
+	ReleaseDir string `json:",omitempty"`
+	BootID     string
 
-	dir string // empty: memory only
+	// Without NginxManaged, NginxActive=false only means that nobody looked.
+	NginxManaged bool `json:",omitempty"` // this activation replaces nginx configuration
+	NginxActive  bool // nginx was running before
+	Nginx        bool // reloading or starting it may have been requested
+
+	dir      string // empty: memory only
+	rebooted bool   // since the activation
 }
 
 const journalVersion = 1
@@ -210,7 +214,7 @@ func (s *System) snapshot(ctx context.Context, a *activation) (*journal, error) 
 		if err != nil {
 			return nil, err
 		}
-		j.NginxActive = u.Active == "active"
+		j.NginxManaged, j.NginxActive = true, !u.stopped() && u.Active != "deactivating"
 	}
 	return j, nil
 }
@@ -415,13 +419,6 @@ func (s *System) rollback(ctx context.Context, j *journal) error {
 		_, err := s.do(ctx, "systemctl", args...)
 		try("systemctl "+strings.Join(args, " "), err)
 	}
-	stop := func(name string) {
-		if _, err := s.do(ctx, "systemctl", "stop", name+".service"); err != nil {
-			try("stopping "+name, err)
-		} else if now, err := s.unitState(ctx, name); err != nil || !now.stopped() {
-			try("stopping "+name, errors.Join(fmt.Errorf("service is %s", now.Active), err))
-		}
-	}
 	kept := map[string]bool{}
 	for _, u := range j.Units {
 		if !u.Existed && exists(s.Paths.unit(u.Name)) {
@@ -454,7 +451,7 @@ func (s *System) rollback(ctx context.Context, j *journal) error {
 				continue
 			}
 			if !cur.stopped() {
-				stop(u.Name)
+				try("stopping "+u.Name, s.stopUnit(ctx, u.Name))
 			}
 			// Forget the failed state of a unit that no longer has a file.
 			s.do(ctx, "systemctl", "reset-failed", u.Name+".service")
@@ -468,7 +465,7 @@ func (s *System) rollback(ctx context.Context, j *journal) error {
 		switch {
 		case !u.Active:
 			if !cur.stopped() {
-				stop(u.Name)
+				try("stopping "+u.Name, s.stopUnit(ctx, u.Name))
 			}
 			continue
 		case u.unchanged(cur):
@@ -485,13 +482,7 @@ func (s *System) rollback(ctx context.Context, j *journal) error {
 		}
 	}
 	try("verifying restored services", s.verifyStable(ctx, verify))
-	if j.Nginx && j.NginxActive {
-		_, err := s.do(ctx, "nginx", "-t")
-		try("nginx -t", err)
-		if err == nil {
-			run("reload-or-restart", "nginx.service")
-		}
-	}
+	try("nginx", s.restoreNginx(ctx, j))
 	if len(errs) == 0 && j.ReleaseDir != "" {
 		try("removing "+j.ReleaseDir, os.RemoveAll(j.ReleaseDir))
 	}
@@ -499,6 +490,59 @@ func (s *System) rollback(ctx context.Context, j *journal) error {
 		try("closing journal", s.discard(j))
 	}
 	return errors.Join(errs...)
+}
+
+func (s *System) stopUnit(ctx context.Context, name string) error {
+	if _, err := s.do(ctx, "systemctl", "stop", name+".service"); err != nil {
+		return err
+	}
+	u, err := s.unitState(ctx, name)
+	if err == nil && !u.stopped() {
+		err = fmt.Errorf("still %s", u.Active)
+	}
+	return err
+}
+
+// restoreNginx follows the restored files. It leaves nginx alone unless the
+// journal proves that the activation involved it.
+func (s *System) restoreNginx(ctx context.Context, j *journal) error {
+	if !j.NginxManaged && !j.NginxActive && !j.Nginx {
+		return nil
+	}
+	now, err := s.unitState(ctx, "nginx")
+	if err != nil {
+		return err
+	}
+	if !j.NginxActive && j.Nginx && !j.rebooted {
+		// It was the activation that started nginx.
+		if !now.stopped() {
+			if err := s.stopUnit(ctx, "nginx"); err != nil {
+				return fmt.Errorf("stopping nginx: %w", err)
+			}
+		}
+		j.Nginx = false // whoever starts it before a retry wants it running
+		return j.save()
+	}
+	// The new configuration was loaded for certain, or only if somebody else
+	// reloaded or started nginx in the meantime.
+	loaded := j.Nginx || j.rebooted
+	if now.stopped() && !(loaded && j.NginxActive) {
+		return nil
+	}
+	if _, err := s.do(ctx, "nginx", "-t"); err != nil {
+		if loaded {
+			return fmt.Errorf("nginx -t: %w", err)
+		}
+		s.printf("warning: nginx was not reloaded, its configuration has errors: %v\n", err)
+		return nil
+	}
+	if _, err := s.do(ctx, "systemctl", "reload-or-restart", "nginx.service"); err != nil {
+		return err
+	}
+	if now, err = s.unitState(ctx, "nginx"); err == nil && now.Active != "active" {
+		err = fmt.Errorf("nginx is %s after reload", now.Active)
+	}
+	return err
 }
 
 func (s *System) restoreFile(ctx context.Context, j *journal, f *savedFile) error {
@@ -567,11 +611,9 @@ func (s *System) recover(ctx context.Context) error {
 		return nil
 	}
 	s.printf("Recovering interrupted activation of %s\n", j.App)
-	if j.BootID != s.bootID() {
-		// The host restarted in between, so nginx has loaded the half-written
-		// generation whether or not sync got to it. Units show it themselves.
-		j.Nginx = true
-	}
+	// After a restart of the host nginx runs the half-written generation, whether
+	// or not sync got to it. Units show by themselves that they were restarted.
+	j.rebooted = j.BootID != s.bootID()
 	if err := s.rollback(ctx, j); err != nil {
 		return fmt.Errorf("recovering %s from an interrupted run: %w", j.App, err)
 	}

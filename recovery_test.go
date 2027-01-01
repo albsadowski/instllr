@@ -1,7 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
+	"strings"
 	"testing"
 )
 
@@ -188,5 +192,220 @@ func TestRollbackToAFailingWorker(t *testing.T) {
 	f.mustSync()
 	if f.host.unit(mail).active != "active" {
 		t.Error("the fix was not deployed")
+	}
+}
+
+func (f *fixture) setNginx(active bool) {
+	f.host.units["nginx"] = &fakeUnit{active: "inactive", sub: "dead"}
+	if active {
+		f.must(f.host.start("nginx"))
+	}
+}
+
+func (f *fixture) reboot() {
+	f.write(f.sys.Paths.at("proc/sys/kernel/random/boot_id"), "another", 0644)
+	for name, u := range f.host.units {
+		if u.enabled {
+			f.must(f.host.start(name))
+		}
+	}
+}
+
+// nginxCalls lists what was done to nginx since the last command.
+func (f *fixture) nginxCalls() (calls []string) {
+	for _, c := range f.host.calls {
+		if strings.Contains(c, "nginx") {
+			calls = append(calls, c)
+		}
+	}
+	return calls
+}
+
+// The state record fails after nginx was reloaded, or started, successfully.
+func TestNginxStateIsRestored(t *testing.T) {
+	for _, active := range []bool{true, false} {
+		for _, interrupted := range []bool{true, false} {
+			t.Run(fmt.Sprintf("active-%v/interrupted-%v", active, interrupted), func(t *testing.T) {
+				t.Parallel()
+				f := deployed(t)
+				f.setNginx(active)
+				before, pid := f.snapshot(), f.pid("nginx")
+				f.commit(map[string]string{"apps/api/deployment.yaml": strings.Replace(apiDeployment, "ws: true", "ws: false", 1)})
+				f.at("file:"+f.sys.recordPath("api"), func() error {
+					if f.host.unit("nginx").active != "active" {
+						t.Error("nginx was not started; the scenario is not reproduced")
+					}
+					if interrupted {
+						return errInterrupted
+					}
+					return errors.New("injected")
+				})
+				if f.sync() == nil {
+					t.Fatal("sync succeeded")
+				}
+				f.must(f.sys.recover(t.Context()))
+				u := f.host.unit("nginx")
+				if (u.active == "active") != active || active && u.pid != pid {
+					t.Errorf("nginx is %s", u.active)
+				}
+				if conf := f.sys.Paths.nginx(service); strip(f.snapshot()[conf]) != strip(before[conf]) {
+					t.Error("the configuration was not restored")
+				}
+				if calls := f.nginxCalls(); active && calls[len(calls)-1] != "systemctl reload-or-restart nginx.service" {
+					t.Errorf("the restored configuration was not loaded: %q", calls)
+				}
+			})
+		}
+	}
+}
+
+func TestFailedNginxStopKeepsTheJournal(t *testing.T) {
+	t.Parallel()
+	f := deployed(t)
+	f.setNginx(false)
+	f.commit(map[string]string{"apps/api/deployment.yaml": strings.Replace(apiDeployment, "ws: true", "ws: false", 1)})
+	f.host.fail["systemctl stop nginx"] = "busy"
+	f.at("commit", func() error { return errors.New("injected") })
+	f.failSync("stopping nginx")
+	if !exists(f.sys.pendingDir()) {
+		t.Fatal("the journal is gone")
+	}
+	f.host.fail = map[string]string{}
+	f.must(f.sys.recover(t.Context()))
+	if f.host.unit("nginx").active != "inactive" || exists(f.sys.pendingDir()) {
+		t.Error("the retry did not stop nginx")
+	}
+}
+
+// A rollback that stopped nginx but failed elsewhere must not stop it again
+// after an operator has started it.
+func TestRetryKeepsNginxStartedByOperator(t *testing.T) {
+	t.Parallel()
+	f := deployed(t)
+	f.setNginx(false)
+	f.release("acme/api", "v1.1.0", apiManifest)
+	f.commit(map[string]string{"apps/api/deployment.yaml": strings.Replace(apiDeployment, "ws: true", "ws: false", 1)})
+	f.at("commit", func() error { return errInterrupted })
+	f.failSync("interrupted")
+	f.host.fail["systemctl restart"] = "broken"
+	if err := f.sys.recover(t.Context()); err == nil || f.host.unit("nginx").active != "inactive" {
+		t.Fatalf("recover: %v, nginx is %s", err, f.host.unit("nginx").active)
+	}
+	f.host.fail = map[string]string{}
+	f.setNginx(true)
+	f.must(f.sys.recover(t.Context()))
+	if f.host.unit("nginx").active != "active" {
+		t.Error("nginx was stopped")
+	}
+}
+
+// Only an activation that involves nginx may touch it, whatever happened since.
+func TestUnrelatedNginxIsLeftAlone(t *testing.T) {
+	for _, before := range []bool{true, false} {
+		for _, rebooted := range []bool{true, false} {
+			t.Run(fmt.Sprintf("active-%v/rebooted-%v", before, rebooted), func(t *testing.T) {
+				t.Parallel()
+				f := deployed(t)
+				f.setNginx(before)
+				changeBoth(f)
+				f.at("commit", func() error { return errInterrupted })
+				f.failSync("interrupted")
+				if rebooted {
+					f.reboot()
+				}
+				f.setNginx(true)
+				pid := f.pid("nginx")
+				f.host.calls = nil
+				f.must(f.sys.recover(t.Context()))
+				if calls := f.nginxCalls(); len(calls) > 0 || f.pid("nginx") != pid || f.host.unit("nginx").active != "active" {
+					t.Errorf("nginx was touched: %q", calls)
+				}
+			})
+		}
+	}
+}
+
+// Sync was going to change nginx but died before. Whoever started it since
+// keeps it, with the restored configuration.
+func TestNginxStartedBySomebodyElse(t *testing.T) {
+	for _, rebooted := range []bool{true, false} {
+		t.Run(fmt.Sprintf("rebooted-%v", rebooted), func(t *testing.T) {
+			t.Parallel()
+			f := deployed(t)
+			f.setNginx(false)
+			f.release("acme/api", "v1.1.0", apiManifest)
+			f.commit(map[string]string{"apps/api/deployment.yaml": strings.Replace(apiDeployment, "ws: true", "ws: false", 1)})
+			step := "restart:" + service
+			if rebooted {
+				step = "commit" // nginx was even started, but not in this boot
+			}
+			f.at(step, func() error { return errInterrupted })
+			f.failSync("interrupted")
+			if rebooted {
+				f.reboot()
+			}
+			f.setNginx(true)
+			pid := f.pid("nginx")
+			f.host.calls = nil
+			f.must(f.sys.recover(t.Context()))
+			if f.host.unit("nginx").active != "active" || f.pid("nginx") != pid {
+				t.Error("nginx was stopped or restarted")
+			}
+			if calls := f.nginxCalls(); len(calls) != 1 || calls[0] != "systemctl reload-or-restart nginx.service" {
+				t.Errorf("calls %q", calls)
+			}
+		})
+	}
+}
+
+// Journals of the previous version: Nginx was set just before the reload, and
+// NginxActive only for activations that involved nginx.
+func TestNginxInOlderJournals(t *testing.T) {
+	for _, c := range []struct {
+		name                  string
+		involved, was, active bool
+		rebooted              bool
+		want                  string
+	}{
+		{"app only", false, false, true, false, ""},
+		{"app only after a reboot", false, false, true, true, ""},
+		{"reloaded", true, true, true, false, "systemctl reload-or-restart nginx.service"},
+		{"died before the reload and rebooted", false, true, true, true, "systemctl reload-or-restart nginx.service"},
+		{"started", true, false, true, false, "systemctl stop nginx.service"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+			f := interruptedRotation(t)
+			path := f.sys.pendingDir() + "/journal.json"
+			data, _ := os.ReadFile(path)
+			var old map[string]any
+			f.must(json.Unmarshal(data, &old))
+			delete(old, "NginxManaged")
+			old["Nginx"], old["NginxActive"] = c.involved, c.was
+			data, _ = json.Marshal(old)
+			f.write(path, string(data), 0600)
+			if c.rebooted {
+				f.reboot()
+			}
+			f.setNginx(c.active)
+			f.host.calls = nil
+			f.must(f.sys.recover(t.Context()))
+			if got := strings.Join(f.nginxCalls(), " "); got != c.want {
+				t.Errorf("calls %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// Another site's broken configuration makes nginx reject the new one. Nothing
+// was loaded, so the rollback is complete although validation still fails.
+func TestForeignNginxErrorDoesNotBlockRollback(t *testing.T) {
+	t.Parallel()
+	f := deployed(t)
+	f.write(f.sys.Paths.nginx("foreign"), "server_name rejected.example.com;", 0644)
+	f.commit(map[string]string{"apps/api/deployment.yaml": strings.Replace(apiDeployment, "ws: true", "ws: false", 1)})
+	f.failSync("previous version restored")
+	if exists(f.sys.pendingDir()) {
+		t.Error("the journal was kept")
 	}
 }
